@@ -130,7 +130,7 @@ new file mode 100644
 index 0000000..50322e6
 --- /dev/null
 +++ b/bsd/dev/ddv_gpu_core.c
-@@ -0,0 +1,1104 @@
+@@ -0,0 +1,1105 @@
 +/*
 + * Milestone C: Adreno 509/512 kernel GPU core (SMMU 4K tables, IOVA free-list,
 + * ringbuffer wrap, SPI 332 fence IRQ, GEM BO manager, IB1 submission).
@@ -203,12 +203,13 @@ index 0000000..50322e6
 +
 +/* SMMU v2 4K granule descriptors (AttrIndx 0 = NC) */
 +#define DDV_PTE_TABLE(p)            (((uint64_t)(p) & 0x0000fffffffff000ull) | 0x3ull)
++/* AttrIndx=1 (WBWA), AP01 (bit 6, RW), SH=OS (2<<8), AF (1<<10), no XN/PXN */
 +#define DDV_PTE_BLOCK_2M(p) \
-+	(((uint64_t)(p) & 0x0000ffffffe00000ull) | \
-+	 (2ull << 8) | (1ull << 10) | (1ull << 53) | (1ull << 54) | 0x1ull)
++	(((uint64_t)(p) & 0x0000ffffffe00000ull) | (1ull << 2) | \
++	 (1ull << 6) | (2ull << 8) | (1ull << 10) | 0x1ull)
 +#define DDV_PTE_PAGE_4K(p) \
-+	(((uint64_t)(p) & 0x0000fffffffff000ull) | \
-+	 (2ull << 8) | (1ull << 10) | (1ull << 53) | (1ull << 54) | 0x3ull)
++	(((uint64_t)(p) & 0x0000fffffffff000ull) | (1ull << 2) | \
++	 (1ull << 6) | (2ull << 8) | (1ull << 10) | 0x3ull)
 +
 +#define DDV_MAX_L2_HI               4u
 +#define DDV_MAX_L3_GEM              128u /* 128 * 2 MiB = 256 MiB */
