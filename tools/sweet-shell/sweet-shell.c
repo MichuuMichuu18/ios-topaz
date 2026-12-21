@@ -771,6 +771,22 @@ static void gt_put_rc(int cfd, const char *lbl, long v)
 	}
 }
 
+static void gt_param_one(int cfd, int fd, uint32_t param, const char *name)
+{
+	struct gt_param prm = { 0x10, param, 0, 0, 0 };
+	int rc = sys_ioctl(fd, GT_GET_PARAM, &prm);
+	if (rc == 0) {
+		fd_puts(cfd, name);
+		fd_puts(cfd, "=0x");
+		fd_puthex(cfd, prm.value, 8);
+		fd_puts(cfd, "\n");
+	} else {
+		fd_puts(cfd, name);
+		gt_put_rc(cfd, " FAIL rc=", rc);
+		fd_puts(cfd, "\n");
+	}
+}
+
 static void cmd_gputest(int cfd)
 {
 	int fd = sys_open("/dev/dri/renderD128", O_RDWR, 0);
@@ -780,22 +796,13 @@ static void cmd_gputest(int cfd)
 		return;
 	}
 
-	static const uint32_t ps[] = { 0x01, 0x03, 0x02, 0x06, 0x0e, 0x0f, 0x10 };
-	static const char *pn[] = { "gpu_id", "chip_id", "gmem_sz", "gmem_base", "va_start", "va_size", "hbb" };
-	for (int i = 0; i < 7; i++) {
-		struct gt_param prm = { 0x10, ps[i], 0, 0, 0 };
-		int rc = sys_ioctl(fd, GT_GET_PARAM, &prm);
-		if (rc == 0) {
-			fd_puts(cfd, pn[i]);
-			fd_puts(cfd, "=0x");
-			fd_puthex(cfd, prm.value, 8);
-			fd_puts(cfd, "\n");
-		} else {
-			fd_puts(cfd, pn[i]);
-			gt_put_rc(cfd, " FAIL rc=", rc);
-			fd_puts(cfd, "\n");
-		}
-	}
+	gt_param_one(cfd, fd, 0x01u, "gpu_id");
+	gt_param_one(cfd, fd, 0x03u, "chip_id");
+	gt_param_one(cfd, fd, 0x02u, "gmem_sz");
+	gt_param_one(cfd, fd, 0x06u, "gmem_base");
+	gt_param_one(cfd, fd, 0x0eu, "va_start");
+	gt_param_one(cfd, fd, 0x0fu, "va_size");
+	gt_param_one(cfd, fd, 0x10u, "hbb");
 
 	struct gt_gem_new cnew = { 4096, 0x20000, 0 }, dnew = { 4096, 0x20000, 0 };
 	if (sys_ioctl(fd, GT_GEM_NEW, &cnew) < 0 || sys_ioctl(fd, GT_GEM_NEW, &dnew) < 0) {
