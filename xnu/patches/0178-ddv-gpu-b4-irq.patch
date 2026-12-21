@@ -1,0 +1,476 @@
+diff --git a/pexpert/pexpert/arm/protos.h b/pexpert/pexpert/arm/protos.h
+index 653315c..8cf58ee 100644
+--- a/pexpert/pexpert/arm/protos.h
++++ b/pexpert/pexpert/arm/protos.h
+@@ -38,6 +38,13 @@ int uart_getc(void);
+ void pe_init_fiq(void);
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ extern uint32_t sweet_vtimer_intid;
++typedef void (*sweet_irq_handler_t)(uint32_t intid, void *ctx);
++extern int sweet_irq_register(uint32_t intid, sweet_irq_handler_t handler, void *ctx);
++extern void sweet_irq_unregister(uint32_t intid);
++extern int sweet_irq_dispatch(uint32_t intid);
++extern int sweet_gic_enable_spi(uint32_t intid, uint32_t edge);
++extern void sweet_gic_disable_spi(uint32_t intid);
++extern void sweet_gic_dump_spi(uint32_t intid);
+ #endif
+ 
+ #ifdef PRIVATE
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index ea485ac..c908ee8 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -222,5 +222,199 @@
+ 	__builtin_arm_isb(ISB_SY);
+ #endif /* SWEET */
+ }
++
++#if defined(SWEET)
++#define SWEET_GICD_IGROUPR    0x0080u
++#define SWEET_GICD_ISENABLER  0x0100u
++#define SWEET_GICD_ICENABLER  0x0180u
++#define SWEET_GICD_ISPENDR    0x0200u
++#define SWEET_GICD_ICPENDR    0x0280u
++#define SWEET_GICD_ISACTIVER  0x0300u
++#define SWEET_GICD_IPRIORITYR 0x0400u
++#define SWEET_GICD_ICFGR      0x0C00u
++#define SWEET_GICD_IROUTER    0x6000u
++#define SWEET_IRQ_MAX_SLOTS   16u
++
++struct sweet_irq_slot {
++	volatile uint32_t intid;
++	sweet_irq_handler_t handler;
++	void *ctx;
++};
++
++static struct sweet_irq_slot sweet_irq_slots[SWEET_IRQ_MAX_SLOTS];
++
++static void
++sweet_gic_wait_rwp(void)
++{
++	uint32_t i;
++
++	for (i = 0u; i < 1000000u; i++) {
++		if ((gicd_read32(GICD_CTLR) & GICD_CTLR_RWP) == 0u) {
++			return;
++		}
++	}
++	kprintf("SWEET GIC: RWP wait timed out (CTLR=%#x)\n", gicd_read32(GICD_CTLR));
++}
++
++int
++sweet_irq_register(uint32_t intid, sweet_irq_handler_t handler, void *ctx)
++{
++	uint32_t i;
++	int free_idx = -1;
++
++	if (intid < 32u || intid >= 1020u || handler == NULL) {
++		return -1;
++	}
++	for (i = 0u; i < SWEET_IRQ_MAX_SLOTS; i++) {
++		if (sweet_irq_slots[i].intid == intid) {
++			sweet_irq_slots[i].ctx = ctx;
++			sweet_irq_slots[i].handler = handler;
++			__asm__ volatile("dmb ishst" ::: "memory");
++			return 0;
++		}
++		if (free_idx < 0 && sweet_irq_slots[i].intid == 0u) {
++			free_idx = (int)i;
++		}
++	}
++	if (free_idx < 0) {
++		return -1;
++	}
++	sweet_irq_slots[free_idx].ctx = ctx;
++	sweet_irq_slots[free_idx].handler = handler;
++	__asm__ volatile("dmb ishst" ::: "memory");
++	sweet_irq_slots[free_idx].intid = intid;
++	__asm__ volatile("dmb ishst" ::: "memory");
++	return 0;
++}
++
++void
++sweet_irq_unregister(uint32_t intid)
++{
++	uint32_t i;
++
++	for (i = 0u; i < SWEET_IRQ_MAX_SLOTS; i++) {
++		if (sweet_irq_slots[i].intid == intid) {
++			sweet_irq_slots[i].intid = 0u;
++			__asm__ volatile("dmb ishst" ::: "memory");
++			sweet_irq_slots[i].handler = NULL;
++			sweet_irq_slots[i].ctx = NULL;
++			return;
++		}
++	}
++}
++
++int
++sweet_irq_dispatch(uint32_t intid)
++{
++	uint32_t i;
++
++	if (intid < 32u || intid >= 1020u) {
++		return 0;
++	}
++	for (i = 0u; i < SWEET_IRQ_MAX_SLOTS; i++) {
++		if (sweet_irq_slots[i].intid == intid) {
++			sweet_irq_handler_t h;
++			void *c;
++
++			__asm__ volatile("dmb ishld" ::: "memory");
++			h = sweet_irq_slots[i].handler;
++			c = sweet_irq_slots[i].ctx;
++			if (h != NULL) {
++				h(intid, c);
++				return 1;
++			}
++		}
++	}
++	return 0;
++}
++
++void
++sweet_gic_dump_spi(uint32_t intid)
++{
++	uint32_t reg_off, shift, pri_off, pri_shift, cfg_off, cfg_shift;
++	uint32_t grp, en, pend, act, pri, cfg;
++	uint64_t router;
++
++	if (gicd_base == 0 || intid < 32u || intid >= 1020u) {
++		return;
++	}
++	reg_off = (intid / 32u) * 4u;
++	shift = intid % 32u;
++	pri_off = (intid / 4u) * 4u;
++	pri_shift = (intid % 4u) * 8u;
++	cfg_off = (intid / 16u) * 4u;
++	cfg_shift = (intid % 16u) * 2u;
++
++	grp = (gicd_read32(SWEET_GICD_IGROUPR + reg_off) >> shift) & 1u;
++	en = (gicd_read32(SWEET_GICD_ISENABLER + reg_off) >> shift) & 1u;
++	pend = (gicd_read32(SWEET_GICD_ISPENDR + reg_off) >> shift) & 1u;
++	act = (gicd_read32(SWEET_GICD_ISACTIVER + reg_off) >> shift) & 1u;
++	pri = (gicd_read32(SWEET_GICD_IPRIORITYR + pri_off) >> pri_shift) & 0xFFu;
++	cfg = (gicd_read32(SWEET_GICD_ICFGR + cfg_off) >> cfg_shift) & 0x3u;
++	router = *(volatile uint64_t *)(gicd_base + (vm_offset_t)(SWEET_GICD_IROUTER + intid * 8u));
++	kprintf("SWEET GIC [intid=%u]: ctlr=%#x grp=%u en=%u pend=%u act=%u pri=%#x cfg=%u router=%#llx\n",
++	    intid, gicd_read32(GICD_CTLR), grp, en, pend, act, pri, cfg,
++	    (unsigned long long)router);
++}
++
++int
++sweet_gic_enable_spi(uint32_t intid, uint32_t edge)
++{
++	uint32_t reg_off, bit, pri_off, pri_shift, cfg_off, cfg_shift, val;
++	uint64_t mpidr, aff;
++
++	if (gicd_base == 0 || intid < 32u || intid >= 1020u) {
++		return -1;
++	}
++	reg_off = (intid / 32u) * 4u;
++	bit = 1u << (intid % 32u);
++	pri_off = (intid / 4u) * 4u;
++	pri_shift = (intid % 4u) * 8u;
++	cfg_off = (intid / 16u) * 4u;
++	cfg_shift = (intid % 16u) * 2u;
++
++	gicd_write32(SWEET_GICD_ICENABLER + reg_off, bit);
++	sweet_gic_wait_rwp();
++
++	val = gicd_read32(SWEET_GICD_IGROUPR + reg_off);
++	gicd_write32(SWEET_GICD_IGROUPR + reg_off, val | bit);
++
++	val = gicd_read32(SWEET_GICD_IPRIORITYR + pri_off);
++	val = (val & ~(0xFFu << pri_shift)) | (0xA0u << pri_shift);
++	gicd_write32(SWEET_GICD_IPRIORITYR + pri_off, val);
++
++	val = gicd_read32(SWEET_GICD_ICFGR + cfg_off);
++	val &= ~(0x3u << cfg_shift);
++	if (edge != 0u) {
++		val |= (0x2u << cfg_shift);
++	}
++	gicd_write32(SWEET_GICD_ICFGR + cfg_off, val);
++
++	mpidr = __builtin_arm_rsr64("MPIDR_EL1");
++	aff = mpidr & 0x000000FF00FFFFFFULL;
++	*(volatile uint64_t *)(gicd_base + (vm_offset_t)(SWEET_GICD_IROUTER + intid * 8u)) = aff;
++
++	gicd_write32(SWEET_GICD_ICPENDR + reg_off, bit);
++	__asm__ volatile("dsb sy" ::: "memory");
++	gicd_write32(SWEET_GICD_ISENABLER + reg_off, bit);
++	sweet_gic_wait_rwp();
++	sweet_gic_dump_spi(intid);
++	return 0;
++}
++
++void
++sweet_gic_disable_spi(uint32_t intid)
++{
++	uint32_t reg_off, bit;
++
++	if (gicd_base == 0 || intid < 32u || intid >= 1020u) {
++		return;
++	}
++	reg_off = (intid / 32u) * 4u;
++	bit = 1u << (intid % 32u);
++	gicd_write32(SWEET_GICD_ICENABLER + reg_off, bit);
++	sweet_gic_wait_rwp();
++}
++#endif /* SWEET */
+ #else
+ void
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index beabfd7..13b5333 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1963,6 +1963,6 @@
+ 	} else {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+-		if (cdp->interrupt_handler) {
++		if (!sweet_irq_dispatch(intid) && cdp->interrupt_handler) {
+ 			cdp->interrupt_handler(cdp->interrupt_target,
+ 			    cdp->interrupt_refCon,
+ 			    cdp->interrupt_nub,
+diff --git a/bsd/dev/ddv_gpu_cp.c b/bsd/dev/ddv_gpu_cp.c
+index b90de1a..114ef46 100644
+--- a/bsd/dev/ddv_gpu_cp.c
++++ b/bsd/dev/ddv_gpu_cp.c
+@@ -10,6 +10,12 @@
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern pmap_t kernel_pmap;
++extern int sweet_irq_register(uint32_t intid,
++    void (*handler)(uint32_t intid, void *ctx), void *ctx);
++extern void sweet_irq_unregister(uint32_t intid);
++extern int sweet_gic_enable_spi(uint32_t intid, uint32_t edge);
++extern void sweet_gic_disable_spi(uint32_t intid);
++extern void sweet_gic_dump_spi(uint32_t intid);
+ 
+ void ddv_gpu_cp_run(uint32_t cp_mode, const uint8_t *pm4_fw, uint32_t pm4_len,
+     const uint8_t *pfp_fw, uint32_t pfp_len, int zap_ok);
+@@ -30,6 +36,7 @@ void ddv_gpu_cp_run(uint32_t cp_mode, const uint8_t *pm4_fw, uint32_t pm4_len,
+ #define A5XX_RBBM_ALWAYS_COUNT              0x000u
+ #define A5XX_RBBM_INTERFACE_HANG_INT_CNTL   0x02Fu
+ #define A5XX_RBBM_INT_CLEAR_CMD             0x037u
++#define A5XX_RBBM_INT_0_MASK                0x038u
+ #define A5XX_RBBM_CLOCK_CNTL                0x067u
+ #define A5XX_RBBM_AHB_CNTL0                 0x093u
+ #define A5XX_RBBM_AHB_CNTL1                 0x094u
+@@ -134,6 +141,16 @@ void ddv_gpu_cp_run(uint32_t cp_mode, const uint8_t *pm4_fw, uint32_t pm4_len,
+ #define DDV_MAGIC_AFTER                     0xA512B2B0u
+ #define DDV_SCRATCH_B3_FENCE_OFF            0x104ull
+ #define DDV_SCRATCH_IB1_OFF                 0x200ull
++#define CP_WAIT_MEM_WRITES                  0x12u
++#define CP_EVENT_WRITE                      0x46u
++#define A5XX_CACHE_FLUSH_TS                 4u
++#define A5XX_INT_CP_CACHE_FLUSH_TS          20u
++#define DDV_GPU_IRQ_INTID                   332u
++#define DDV_SCRATCH_B4_REF_OFF              0x108ull
++#define DDV_SCRATCH_B4_FENCE_OFF            0x10Cull
++#define DDV_B4_FENCE_1                      0xB4B40001u
++#define DDV_B4_FENCE_2                      0xB4B40002u
++#define DDV_B4_STORM_LIMIT                  16u
+ #define DDV_B3_FENCE_MAGIC                  0xA512B300u
+ #define DDV_FB_BASE_PA                      0x9D400000ull
+ #define DDV_FB_STRIDE                       4320u
+@@ -739,6 +756,186 @@ ddv_cp_hw_init(vm_offset_t gpu, uint32_t enable_hwcg, uint32_t pfp_ver)
+ 	ddv_cp_mb();
+ }
+ 
++struct ddv_b4_irq_ctx {
++	vm_offset_t gpu;
++	volatile uint32_t count;
++	volatile uint32_t spurious;
++	volatile uint32_t seen;
++	volatile uint32_t last;
++	volatile uint32_t mask;
++	volatile uint32_t storm;
++};
++
++static struct ddv_b4_irq_ctx g_b4_ctx;
++
++static void
++ddv_b4_irq_handler(uint32_t intid, void *arg)
++{
++	struct ddv_b4_irq_ctx *ctx = (struct ddv_b4_irq_ctx *)arg;
++	uint32_t st, clr;
++
++	(void)intid;
++	if (ctx == NULL || ctx->gpu == 0) {
++		return;
++	}
++	st = ddv_gpu_reg_rd(ctx->gpu, A5XX_RBBM_INT_0_STATUS);
++	clr = st & ctx->mask;
++	ctx->last = st;
++	ctx->seen |= st;
++	if (clr != 0u) {
++		ddv_gpu_reg_wr(ctx->gpu, A5XX_RBBM_INT_CLEAR_CMD, clr);
++		(void)ddv_gpu_reg_rd(ctx->gpu, A5XX_RBBM_INT_0_STATUS);
++		__asm__ volatile("dsb sy" ::: "memory");
++		ctx->count++;
++	} else {
++		ctx->spurious++;
++	}
++	if (ctx->count + ctx->spurious >= DDV_B4_STORM_LIMIT) {
++		ctx->storm = 1u;
++		ddv_gpu_reg_wr(ctx->gpu, A5XX_RBBM_INT_0_MASK, 0u);
++		ddv_gpu_reg_wr(ctx->gpu, A5XX_RBBM_INT_CLEAR_CMD, 0xffffffffu);
++		(void)ddv_gpu_reg_rd(ctx->gpu, A5XX_RBBM_INT_0_STATUS);
++		__asm__ volatile("dsb sy" ::: "memory");
++		sweet_gic_disable_spi(DDV_GPU_IRQ_INTID);
++	}
++	__asm__ volatile("dmb ish" ::: "memory");
++}
++
++static int
++ddv_cp_b4_submit(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t cb0,
++    uint32_t * rb, uint8_t * scratch, uint64_t scratch_pa,
++    uint32_t *wptr_io, uint32_t seq, uint32_t fence_val,
++    uint32_t *irq_delta_out)
++{
++	uint32_t wptr = *wptr_io;
++	uint32_t c0, s0, i, rptr = 0u, mem = 0u, ref = 0u, fence = 0u;
++	uint32_t fsr, sg, delta, sp_delta, seen, last, storm;
++	uint64_t ref_pa = scratch_pa + DDV_SCRATCH_B4_REF_OFF;
++	uint64_t fence_pa = scratch_pa + DDV_SCRATCH_B4_FENCE_OFF;
++
++	c0 = g_b4_ctx.count;
++	s0 = g_b4_ctx.spurious;
++	*(volatile uint32_t *)(scratch + DDV_SCRATCH_B4_REF_OFF) = 0u;
++	*(volatile uint32_t *)(scratch + DDV_SCRATCH_B4_FENCE_OFF) = 0xDEADBEEFu;
++	ddv_cp_dcache_clean(scratch, 0x140ull);
++
++	rb[wptr++] = ddv_cp_type7(CP_WAIT_MEM_WRITES, 0u);
++	rb[wptr++] = ddv_cp_type7(CP_MEM_WRITE, 3u);
++	rb[wptr++] = (uint32_t)(ref_pa & 0xffffffffull);
++	rb[wptr++] = (uint32_t)(ref_pa >> 32);
++	rb[wptr++] = seq;
++	rb[wptr++] = ddv_cp_type7(CP_EVENT_WRITE, 4u);
++	rb[wptr++] = A5XX_CACHE_FLUSH_TS | (1u << 31);
++	rb[wptr++] = (uint32_t)(fence_pa & 0xffffffffull);
++	rb[wptr++] = (uint32_t)(fence_pa >> 32);
++	rb[wptr++] = fence_val;
++	ddv_cp_dcache_clean(rb, (uint64_t)wptr * 4ull);
++	ddv_gpu_reg_wr(gpu, A5XX_CP_RB_WPTR, wptr);
++	ddv_cp_mb();
++	*wptr_io = wptr;
++
++	for (i = 0u; i < 500u; i++) {
++		ddv_cp_dcache_inval(scratch, 0x140ull);
++		rptr = ddv_gpu_reg_rd(gpu, A5XX_CP_RB_RPTR);
++		mem = *(const volatile uint32_t *)(scratch + DDV_SCRATCH_RPTR_OFF);
++		ref = *(const volatile uint32_t *)(scratch + DDV_SCRATCH_B4_REF_OFF);
++		fence = *(const volatile uint32_t *)(scratch + DDV_SCRATCH_B4_FENCE_OFF);
++		if (g_b4_ctx.storm != 0u) {
++			break;
++		}
++		if (rptr == wptr && fence == fence_val && g_b4_ctx.count > c0) {
++			break;
++		}
++		ddv_cp_udelay(1000u);
++	}
++
++	__asm__ volatile("dmb ish" ::: "memory");
++	delta = g_b4_ctx.count - c0;
++	sp_delta = g_b4_ctx.spurious - s0;
++	seen = g_b4_ctx.seen;
++	last = g_b4_ctx.last;
++	storm = g_b4_ctx.storm;
++	fsr = ddv_cp_rd32(cb0, 0x58u);
++	sg = ddv_cp_rd32(smmu, 0x48u);
++	printf("DDV GPU B4 [seq=%u]: rptr=%u mem=%u wptr=%u ref=%u fence=%#x "
++	    "irq_d=%u spur_d=%u last=%#x seen=%#x storm=%u sGFSR=%#x cb0_FSR=%#x st=%#x\n",
++	    seq, rptr, mem, wptr, ref, fence, delta, sp_delta, last, seen, storm,
++	    sg, fsr, ddv_gpu_reg_rd(gpu, A5XX_RBBM_STATUS));
++	if (delta == 0u) {
++		printf("DDV GPU B4 [seq=%u]: int_status=%#x int_mask=%#x\n", seq,
++		    ddv_gpu_reg_rd(gpu, A5XX_RBBM_INT_0_STATUS),
++		    ddv_gpu_reg_rd(gpu, A5XX_RBBM_INT_0_MASK));
++		sweet_gic_dump_spi(DDV_GPU_IRQ_INTID);
++		ddv_cp_dump_diag(gpu, smmu, cb0, "b4_irq");
++	}
++	*irq_delta_out = delta;
++	return (rptr == wptr && ref == seq && fence == fence_val &&
++	    delta >= 1u && storm == 0u && sg == 0u && (fsr & ~0x600u) == 0u) ? 1 : 0;
++}
++
++static void
++ddv_cp_run_b4_irq(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t cb0,
++    uint32_t * rb, uint8_t * scratch, uint64_t scratch_pa, uint32_t wptr)
++{
++	uint32_t mask = 1u << A5XX_INT_CP_CACHE_FLUSH_TS;
++	uint32_t pre_st, post_clr, d1 = 0u, d2 = 0u;
++	int ok1 = 0, ok2 = 0;
++
++	g_b4_ctx.gpu = gpu;
++	g_b4_ctx.count = 0u;
++	g_b4_ctx.spurious = 0u;
++	g_b4_ctx.seen = 0u;
++	g_b4_ctx.last = 0u;
++	g_b4_ctx.mask = mask;
++	g_b4_ctx.storm = 0u;
++	__asm__ volatile("dmb ishst" ::: "memory");
++
++	ddv_gpu_reg_wr(gpu, A5XX_RBBM_INT_0_MASK, 0u);
++	pre_st = ddv_gpu_reg_rd(gpu, A5XX_RBBM_INT_0_STATUS);
++	ddv_gpu_reg_wr(gpu, A5XX_RBBM_INT_CLEAR_CMD, 0xffffffffu);
++	post_clr = ddv_gpu_reg_rd(gpu, A5XX_RBBM_INT_0_STATUS);
++	printf("DDV GPU B4: pre_int=%#x post_clr=%#x mask=%#x intid=%u\n",
++	    pre_st, post_clr, mask, DDV_GPU_IRQ_INTID);
++
++	if (sweet_irq_register(DDV_GPU_IRQ_INTID, ddv_b4_irq_handler, &g_b4_ctx) != 0) {
++		printf("DDV GPU B4: FAIL sweet_irq_register(%u)\n", DDV_GPU_IRQ_INTID);
++		return;
++	}
++	if (sweet_gic_enable_spi(DDV_GPU_IRQ_INTID, 0u) != 0) {
++		printf("DDV GPU B4: FAIL sweet_gic_enable_spi(%u)\n", DDV_GPU_IRQ_INTID);
++		sweet_irq_unregister(DDV_GPU_IRQ_INTID);
++		return;
++	}
++	ddv_gpu_reg_wr(gpu, A5XX_RBBM_INT_0_MASK, mask);
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	ok1 = ddv_cp_b4_submit(gpu, smmu, cb0, rb, scratch, scratch_pa,
++	    &wptr, 1u, DDV_B4_FENCE_1, &d1);
++	if (g_b4_ctx.storm == 0u) {
++		ok2 = ddv_cp_b4_submit(gpu, smmu, cb0, rb, scratch, scratch_pa,
++		    &wptr, 2u, DDV_B4_FENCE_2, &d2);
++	}
++
++	ddv_gpu_reg_wr(gpu, A5XX_RBBM_INT_0_MASK, 0u);
++	ddv_gpu_reg_wr(gpu, A5XX_RBBM_INT_CLEAR_CMD, 0xffffffffu);
++	(void)ddv_gpu_reg_rd(gpu, A5XX_RBBM_INT_0_STATUS);
++	__asm__ volatile("dsb sy" ::: "memory");
++	sweet_gic_disable_spi(DDV_GPU_IRQ_INTID);
++	sweet_irq_unregister(DDV_GPU_IRQ_INTID);
++	g_b4_ctx.gpu = 0;
++
++	if (ok1 && ok2 && (g_b4_ctx.seen & mask) != 0u) {
++		printf("DDV GPU CP: MILESTONE B4 PASS! irq_total=%u (s1=%u s2=%u) "
++		    "bit=CP_CACHE_FLUSH_TS seen=%#x\n",
++		    g_b4_ctx.count, d1, d2, g_b4_ctx.seen);
++	} else {
++		printf("DDV GPU CP: MILESTONE B4 INCOMPLETE ok1=%d ok2=%d "
++		    "irq_total=%u spur=%u seen=%#x storm=%u\n",
++		    ok1, ok2, g_b4_ctx.count, g_b4_ctx.spurious,
++		    g_b4_ctx.seen, g_b4_ctx.storm);
++	}
++}
++
+ void
+ ddv_gpu_cp_run(uint32_t cp_mode, const uint8_t *pm4_fw, uint32_t pm4_len,
+     const uint8_t *pfp_fw, uint32_t pfp_len, int zap_ok)
+@@ -928,6 +1125,12 @@ ddv_gpu_cp_run(uint32_t cp_mode, const uint8_t *pm4_fw, uint32_t pm4_len,
+ 		}
+ 	}
+ 
++	/* Milestone B4 (mode 13): GIC SPI 300 + CACHE_FLUSH_TS IRQ test */
++	if (cp_mode == 13u) {
++		ddv_cp_run_b4_irq(gpu, smmu, cb0, rb, scratch, scratch_pa, wptr);
++		return;
++	}
++
+ 	/* Step 4 (B3): CP_INDIRECT_BUFFER (IB1) -> paint FB stripe + write B3 fence */
+ 	{
+ 		uint32_t *ib = (uint32_t *)(scratch + DDV_SCRATCH_IB1_OFF);
