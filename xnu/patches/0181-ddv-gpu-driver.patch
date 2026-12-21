@@ -130,7 +130,7 @@ new file mode 100644
 index 0000000..50322e6
 --- /dev/null
 +++ b/bsd/dev/ddv_gpu_core.c
-@@ -0,0 +1,1096 @@
+@@ -0,0 +1,1104 @@
 +/*
 + * Milestone C: Adreno 509/512 kernel GPU core (SMMU 4K tables, IOVA free-list,
 + * ringbuffer wrap, SPI 332 fence IRQ, GEM BO manager, IB1 submission).
@@ -180,6 +180,9 @@ index 0000000..50322e6
 +/* SMMU v2 CB0 offsets */
 +#define SMMU_CB_TTBR0               0x020u
 +#define SMMU_CB_FSR                 0x058u
++#define SMMU_CB_FAR_LO              0x060u
++#define SMMU_CB_FAR_HI              0x064u
++#define SMMU_CB_FSYNR0              0x068u
 +#define SMMU_CB_TLBIALL             0x618u
 +#define SMMU_CB_TLBSYNC             0x7F0u
 +#define SMMU_CB_TLBSTATUS           0x7F4u
@@ -740,7 +743,9 @@ index 0000000..50322e6
 +	old_ttbr0 = ddv_rd64(g_cb0, SMMU_CB_TTBR0);
 +	asid_bits = old_ttbr0 & 0xffff000000000000ull;
 +	new_ttbr0 = asid_bits | (l1_pa & 0x0000ffffffffffffull);
-+	ddv_wr64(g_cb0, SMMU_CB_TTBR0, new_ttbr0);
++	ddv_wr(g_cb0, SMMU_CB_TTBR0, (uint32_t)(new_ttbr0 & 0xffffffffull));
++	ddv_wr(g_cb0, SMMU_CB_TTBR0 + 4u, (uint32_t)(new_ttbr0 >> 32));
++	ddv_mb();
 +	ddv_smmu_tlbi_all();
 +
 +	g_free[0].start = DDV_GPU_IOVA_BASE;
@@ -1218,11 +1223,14 @@ index 0000000..50322e6
 +
 +	g_faults++;
 +	printf("DDV GPU CORE: fence timeout want=%u done=%u rptr=%u wptr=%u "
-+	    "st=%#x hwfault=%#x prot=%#x sGFSR=%#x cb0_FSR=%#x\n",
++	    "st=%#x hwfault=%#x prot=%#x sGFSR=%#x cb0_FSR=%#x "
++	    "FAR=%#x:%08x FSYNR0=%#x\n",
 +	    fence, g_completed_fence, ddv_reg_rd(A5XX_CP_RB_RPTR), g_wptr,
 +	    ddv_reg_rd(A5XX_RBBM_STATUS), ddv_reg_rd(A5XX_CP_HW_FAULT),
 +	    ddv_reg_rd(A5XX_CP_PROTECT_STATUS),
-+	    ddv_rd(g_smmu, SMMU_sGFSR), ddv_rd(g_cb0, SMMU_CB_FSR));
++	    ddv_rd(g_smmu, SMMU_sGFSR), ddv_rd(g_cb0, SMMU_CB_FSR),
++	    ddv_rd(g_cb0, SMMU_CB_FAR_HI), ddv_rd(g_cb0, SMMU_CB_FAR_LO),
++	    ddv_rd(g_cb0, SMMU_CB_FSYNR0));
 +	return ETIMEDOUT;
 +}
 +
