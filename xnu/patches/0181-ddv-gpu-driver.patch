@@ -130,7 +130,7 @@ new file mode 100644
 index 0000000..50322e6
 --- /dev/null
 +++ b/bsd/dev/ddv_gpu_core.c
-@@ -0,0 +1,1097 @@
+@@ -0,0 +1,1096 @@
 +/*
 + * Milestone C: Adreno 509/512 kernel GPU core (SMMU 4K tables, IOVA free-list,
 + * ringbuffer wrap, SPI 332 fence IRQ, GEM BO manager, IB1 submission).
@@ -142,6 +142,7 @@ index 0000000..50322e6
 +#include <kern/locks.h>
 +#include <kern/sched_prim.h>
 +#include <kern/clock.h>
++#include <kern/kalloc.h>
 +#include <pexpert/pexpert.h>
 +#include <dev/ddv_gpu_core.h>
 +
@@ -149,8 +150,6 @@ index 0000000..50322e6
 +
 +extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 +extern pmap_t kernel_pmap;
-+extern void *kalloc_data(vm_size_t size, int flags);
-+extern void kfree_data(void *ptr, vm_size_t size);
 +extern int sweet_irq_register(uint32_t intid,
 +    void (*handler)(uint32_t intid, void *ctx), void *ctx);
 +extern void sweet_irq_unregister(uint32_t intid);
@@ -1233,7 +1232,7 @@ new file mode 100644
 index 0000000..45f8fc9
 --- /dev/null
 +++ b/bsd/dev/ddv_gpu_cdev.c
-@@ -0,0 +1,417 @@
+@@ -0,0 +1,415 @@
 +/*
 + * /dev/dri/renderD128 char device exposing exact DRM/MSM UAPI ioctls
 + * plus pread/pwrite BO access keyed by (handle << 32) | byte_offset.
@@ -1393,8 +1392,6 @@ index 0000000..45f8fc9
 +#define DRM_IOCTL_MSM_SUBMITQUEUE_NEW    _IOWR('d', DRM_COMMAND_BASE + DRM_MSM_SUBMITQUEUE_NEW, struct drm_msm_submitqueue)
 +#define DRM_IOCTL_MSM_SUBMITQUEUE_CLOSE  _IOW('d', DRM_COMMAND_BASE + DRM_MSM_SUBMITQUEUE_CLOSE, uint32_t)
 +
-+extern void *kalloc_data(vm_size_t size, int flags);
-+extern void kfree_data(void *ptr, vm_size_t size);
 +#ifndef Z_WAITOK
 +#define Z_WAITOK 0x0000
 +#endif
