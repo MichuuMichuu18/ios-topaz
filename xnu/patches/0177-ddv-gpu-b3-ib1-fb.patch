@@ -1,0 +1,109 @@
+diff --git a/bsd/dev/ddv_gpu_probe.c b/bsd/dev/ddv_gpu_probe.c
+--- a/bsd/dev/ddv_gpu_probe.c
++++ b/bsd/dev/ddv_gpu_probe.c
+@@ -316,6 +316,7 @@
+ 	} else {
+ 		ddv_smmu_l1[ram_l1] = DDV_PTE_TABLE(l2_ram_pa);
+ 		ddv_smmu_l2_ram[ram_l2] = DDV_PTE_BLOCK_2M_X(l1_pa, 1);   /* Normal WBWA */
++		ddv_smmu_l2_ram[(0x9d400000ull >> 21) & 0x1ffull] = DDV_PTE_BLOCK_2M_X(0x9d400000ull, 0); /* FB Normal NC */
+ 	}
+ 
+ 	ddv_gpu_dcache_clean(ddv_smmu_l1, sizeof(ddv_smmu_l1));
+diff --git a/bsd/dev/ddv_gpu_cp.c b/bsd/dev/ddv_gpu_cp.c
+--- a/bsd/dev/ddv_gpu_cp.c
++++ b/bsd/dev/ddv_gpu_cp.c
+@@ -132,6 +132,13 @@
+ #define DDV_SCRATCH_MAGIC_OFF               0x100u
+ #define DDV_MAGIC_BEFORE                    0x11223344u
+ #define DDV_MAGIC_AFTER                     0xA512B2B0u
++#define DDV_SCRATCH_B3_FENCE_OFF            0x104ull
++#define DDV_SCRATCH_IB1_OFF                 0x200ull
++#define DDV_B3_FENCE_MAGIC                  0xA512B300u
++#define DDV_FB_BASE_PA                      0x9D400000ull
++#define DDV_FB_STRIDE                       4320u
++#define DDV_FB_W                            1080u
++#define CP_INDIRECT_BUFFER                  0x3Fu
+ #define DDV_RPTR_SENTINEL                   0xDEAD0000u
+ 
+ /* DMA arena: 160 KB gives room to align RB base to 32 KB by PA */
+@@ -743,7 +750,7 @@
+ 	uint8_t *pm4_dst, *pfp_dst, *scratch;
+ 	uint32_t i, pm4_body_len, pfp_body_len, wptr = 0u;
+ 	uint32_t use_smmu = 1u, use_hwcg = 0u;
+-	uint32_t use_rptr_wb = 0u, cont_on_busy = 1u, rb_cntl;
++	uint32_t use_rptr_wb = 1u, cont_on_busy = 1u, rb_cntl;
+ 	uint32_t rptr_now, fsr_now, sgfsr_now, magic_now, st_now;
+ 
+ 	(void)PE_parse_boot_argn("ddvcpsmmu", &use_smmu, sizeof(use_smmu));
+@@ -917,6 +924,68 @@
+ 			printf("DDV GPU CP: MILESTONE B2b PASS (magic hit, st=%#x)!\n", st_now);
+ 		} else {
+ 			ddv_cp_dump_diag(gpu, smmu, cb0, "mem_write");
+-		}
+-	}
+-}
++			return;
++		}
++	}
++
++	/* Step 4 (B3): CP_INDIRECT_BUFFER (IB1) -> paint FB stripe + write B3 fence */
++	{
++		uint32_t *ib = (uint32_t *)(scratch + DDV_SCRATCH_IB1_OFF);
++		uint64_t ib_pa = scratch_pa + DDV_SCRATCH_IB1_OFF;
++		uint32_t ib_len = 0u, y, col, wptr_b3;
++		uint32_t rptr_b3, mem_b3, fence_b3, fsr_b3, sg_b3;
++
++		*(volatile uint32_t *)(scratch + DDV_SCRATCH_B3_FENCE_OFF) = 0xDEADBEEFu;
++		/* 16 rows x 16 dwords (64px chunks) at x=0..1023 -> solid cyan stripe */
++		for (y = 0u; y < 16u; y++) {
++			uint64_t row_pa = DDV_FB_BASE_PA + (uint64_t)y * (uint64_t)DDV_FB_STRIDE;
++			for (col = 0u; col < 16u; col++) {
++				uint64_t p = row_pa + (uint64_t)col * 64ull;
++				uint32_t k;
++				ib[ib_len++] = ddv_cp_type7(CP_MEM_WRITE, 18u);
++				ib[ib_len++] = (uint32_t)(p & 0xffffffffull);
++				ib[ib_len++] = (uint32_t)(p >> 32);
++				for (k = 0u; k < 16u; k++) {
++					ib[ib_len++] = 0xFF00FFFFu; /* XRGB8888 cyan */
++				}
++			}
++		}
++		ib[ib_len++] = ddv_cp_type7(CP_MEM_WRITE, 3u);
++		ib[ib_len++] = (uint32_t)((scratch_pa + DDV_SCRATCH_B3_FENCE_OFF) & 0xffffffffull);
++		ib[ib_len++] = (uint32_t)((scratch_pa + DDV_SCRATCH_B3_FENCE_OFF) >> 32);
++		ib[ib_len++] = DDV_B3_FENCE_MAGIC;
++		ddv_cp_dcache_clean(scratch, 0x1000ull);
++
++		rb[wptr++] = ddv_cp_type7(CP_INDIRECT_BUFFER, 3u);
++		rb[wptr++] = (uint32_t)(ib_pa & 0xffffffffull);
++		rb[wptr++] = (uint32_t)(ib_pa >> 32);
++		rb[wptr++] = ib_len;
++		ddv_cp_dcache_clean(rb, (uint64_t)wptr * 4ull);
++		wptr_b3 = wptr;
++		ddv_gpu_reg_wr(gpu, A5XX_CP_RB_WPTR, wptr_b3);
++		ddv_cp_mb();
++
++		fence_b3 = 0u;
++		for (i = 0u; i < 500u; i++) {
++			ddv_cp_dcache_inval(scratch, 0x140ull);
++			rptr_b3 = ddv_gpu_reg_rd(gpu, A5XX_CP_RB_RPTR);
++			mem_b3 = *(const volatile uint32_t *)(scratch + DDV_SCRATCH_RPTR_OFF);
++			fence_b3 = *(const volatile uint32_t *)(scratch + DDV_SCRATCH_B3_FENCE_OFF);
++			if (rptr_b3 == wptr_b3 && fence_b3 == DDV_B3_FENCE_MAGIC) {
++				break;
++			}
++			ddv_cp_udelay(1000u);
++		}
++		fsr_b3 = ddv_cp_rd32(cb0, 0x58u);
++		sg_b3 = ddv_cp_rd32(smmu, 0x48u);
++		printf("DDV GPU CP [b3_ib1]: rptr=%u mem=%u wptr=%u ib_len=%u fence=%#x sGFSR=%#x cb0_FSR=%#x st=%#x\n",
++		    rptr_b3, mem_b3, wptr_b3, ib_len, fence_b3, sg_b3, fsr_b3,
++		    ddv_gpu_reg_rd(gpu, A5XX_RBBM_STATUS));
++		if (rptr_b3 == wptr_b3 && fence_b3 == DDV_B3_FENCE_MAGIC &&
++		    sg_b3 == 0u && (fsr_b3 & ~0x600u) == 0u) {
++			printf("DDV GPU CP: MILESTONE B3 PASS! ib1_fence=%#x\n", fence_b3);
++		} else {
++			ddv_cp_dump_diag(gpu, smmu, cb0, "b3_ib1");
++		}
++	}
++}
