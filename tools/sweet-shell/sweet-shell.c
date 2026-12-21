@@ -711,6 +711,183 @@ static void cmd_reboot(int cfd)
 	for (;;) { }
 }
 
+
+#ifndef SYS_ioctl
+#define SYS_ioctl   54
+#endif
+#ifndef SYS_pread
+#define SYS_pread   153
+#endif
+#ifndef SYS_pwrite
+#define SYS_pwrite  154
+#endif
+
+static int  sys_ioctl(int fd, unsigned long req, void *arg) { return (int)syscall6(SYS_ioctl, fd, (long)req, (long)arg, 0, 0, 0); }
+static long sys_pread(int fd, void *buf, size_t n, int64_t off) { return syscall6(SYS_pread, fd, (long)buf, n, (long)off, 0, 0); }
+static long sys_pwrite(int fd, const void *buf, size_t n, int64_t off) { return syscall6(SYS_pwrite, fd, (long)buf, n, (long)off, 0, 0); }
+
+#define _IOC_G(inout, g, n, sz) ((unsigned long)(inout) | (((unsigned long)(sz) & 0x1fffUL) << 16) | ((unsigned long)(g) << 8) | (unsigned long)(n))
+#define _IOW_G(g, n, t)   _IOC_G(0x80000000UL, g, n, sizeof(t))
+#define _IOWR_G(g, n, t)  _IOC_G(0xC0000000UL, g, n, sizeof(t))
+
+struct gt_timespec { int64_t tv_sec, tv_nsec; };
+struct gt_param    { uint32_t pipe, param; uint64_t value; uint32_t len, pad; };
+struct gt_gem_new  { uint64_t size; uint32_t flags, handle; };
+struct gt_gem_info { uint32_t handle, info; uint64_t value; uint32_t len, pad; };
+struct gt_gem_prep { uint32_t handle, op; struct gt_timespec timeout; };
+struct gt_gem_fini { uint32_t handle; };
+struct gt_gem_cls  { uint32_t handle, pad; };
+struct gt_sub_bo   { uint32_t flags, handle; uint64_t presumed; };
+struct gt_sub_cmd  { uint32_t type, submit_idx, submit_offset, size, pad, nr_relocs; uint64_t relocs; };
+struct gt_submit   { uint32_t flags, fence, nr_bos, nr_cmds; uint64_t bos, cmds; int32_t fence_fd; uint32_t queueid; uint64_t in_s, out_s; uint32_t nr_in, nr_out, stride, pad; };
+struct gt_wait     { uint32_t fence, flags; struct gt_timespec timeout; uint32_t queueid; };
+
+#define GT_GET_PARAM   _IOWR_G('d', 0x40, struct gt_param)
+#define GT_GEM_NEW     _IOWR_G('d', 0x42, struct gt_gem_new)
+#define GT_GEM_INFO    _IOWR_G('d', 0x43, struct gt_gem_info)
+#define GT_CPU_PREP    _IOW_G('d',  0x44, struct gt_gem_prep)
+#define GT_CPU_FINI    _IOW_G('d',  0x45, struct gt_gem_fini)
+#define GT_GEM_SUBMIT  _IOWR_G('d', 0x46, struct gt_submit)
+#define GT_WAIT_FENCE  _IOW_G('d',  0x47, struct gt_wait)
+#define GT_GEM_CLOSE   _IOW_G('d',  0x09, struct gt_gem_cls)
+
+static uint32_t gt_type7(uint32_t op, uint32_t cnt)
+{
+	op &= 0x7fu;
+	cnt &= 0x7fffu;
+	uint32_t po = (1u - ((uint32_t)__builtin_popcount(op) & 1u)) & 1u;
+	uint32_t pc = (1u - ((uint32_t)__builtin_popcount(cnt) & 1u)) & 1u;
+	return (7u << 28) | (op << 16) | (po << 23) | cnt | (pc << 15);
+}
+
+static void gt_put_rc(int cfd, const char *lbl, long v)
+{
+	fd_puts(cfd, lbl);
+	if (v < 0) {
+		fd_puts(cfd, "-");
+		fd_putu64(cfd, (uint64_t)(-v));
+	} else {
+		fd_putu64(cfd, (uint64_t)v);
+	}
+}
+
+static void cmd_gputest(int cfd)
+{
+	int fd = sys_open("/dev/dri/renderD128", O_RDWR, 0);
+	if (fd < 0) {
+		gt_put_rc(cfd, "open renderD128 failed rc=", fd);
+		fd_puts(cfd, "\n");
+		return;
+	}
+
+	static const uint32_t ps[] = { 0x01, 0x03, 0x02, 0x06, 0x0e, 0x0f, 0x10 };
+	static const char *pn[] = { "gpu_id", "chip_id", "gmem_sz", "gmem_base", "va_start", "va_size", "hbb" };
+	for (int i = 0; i < 7; i++) {
+		struct gt_param prm = { 0x10, ps[i], 0, 0, 0 };
+		int rc = sys_ioctl(fd, GT_GET_PARAM, &prm);
+		if (rc == 0) {
+			fd_puts(cfd, pn[i]);
+			fd_puts(cfd, "=0x");
+			fd_puthex(cfd, prm.value, 8);
+			fd_puts(cfd, "\n");
+		} else {
+			fd_puts(cfd, pn[i]);
+			gt_put_rc(cfd, " FAIL rc=", rc);
+			fd_puts(cfd, "\n");
+		}
+	}
+
+	struct gt_gem_new cnew = { 4096, 0x20000, 0 }, dnew = { 4096, 0x20000, 0 };
+	if (sys_ioctl(fd, GT_GEM_NEW, &cnew) < 0 || sys_ioctl(fd, GT_GEM_NEW, &dnew) < 0) {
+		fd_puts(cfd, "GEM_NEW failed\n");
+		sys_close(fd);
+		return;
+	}
+	struct gt_gem_info ci = { cnew.handle, 1, 0, 0, 0 }, co = { cnew.handle, 0, 0, 0, 0 };
+	struct gt_gem_info di = { dnew.handle, 1, 0, 0, 0 }, doff = { dnew.handle, 0, 0, 0, 0 };
+	if (sys_ioctl(fd, GT_GEM_INFO, &ci) < 0 || sys_ioctl(fd, GT_GEM_INFO, &co) < 0 ||
+	    sys_ioctl(fd, GT_GEM_INFO, &di) < 0 || sys_ioctl(fd, GT_GEM_INFO, &doff) < 0) {
+		fd_puts(cfd, "GEM_INFO failed\n");
+		sys_close(fd);
+		return;
+	}
+
+	uint32_t sentinel = 0xDEADBEEFu, out = 0u;
+	long wr1 = sys_pwrite(fd, &sentinel, 4, (int64_t)doff.value);
+
+	uint32_t pkt[5] = {
+		gt_type7(0x3Du, 3u), /* CP_MEM_WRITE */
+		(uint32_t)(di.value & 0xffffffffull),
+		(uint32_t)(di.value >> 32),
+		0xC0FFEE42u,
+		gt_type7(0x26u, 0u), /* CP_WAIT_FOR_IDLE */
+	};
+	long wr2 = sys_pwrite(fd, pkt, sizeof(pkt), (int64_t)co.value);
+	if (wr1 != 4 || wr2 != (long)sizeof(pkt)) {
+		gt_put_rc(cfd, "pwrite failed wr1=", wr1);
+		gt_put_rc(cfd, " wr2=", wr2);
+		fd_puts(cfd, "\n");
+		sys_close(fd);
+		return;
+	}
+
+	struct gt_sub_bo bos[2] = { { 1, cnew.handle, 0 }, { 2, dnew.handle, 0 } };
+	struct gt_sub_cmd cmd = { 1, 0, 0, sizeof(pkt), 0, 0, 0 };
+	struct gt_submit sub;
+	memset(&sub, 0, sizeof(sub));
+	sub.flags = 0x10;
+	sub.nr_bos = 2;
+	sub.nr_cmds = 1;
+	sub.bos = (uint64_t)(uintptr_t)bos;
+	sub.cmds = (uint64_t)(uintptr_t)&cmd;
+
+	int srec = sys_ioctl(fd, GT_GEM_SUBMIT, &sub);
+	if (srec < 0) {
+		gt_put_rc(cfd, "GEM_SUBMIT failed rc=", srec);
+		fd_puts(cfd, "\n");
+	} else {
+		struct gt_wait w = { sub.fence, 0, { 2, 0 }, 0 };
+		int wr = sys_ioctl(fd, GT_WAIT_FENCE, &w);
+		struct gt_gem_prep pr = { dnew.handle, 1, { 2, 0 } };
+		struct gt_gem_fini fn = { dnew.handle };
+		int prr = sys_ioctl(fd, GT_CPU_PREP, &pr);
+		long rdr = sys_pread(fd, &out, 4, (int64_t)doff.value);
+		sys_ioctl(fd, GT_CPU_FINI, &fn);
+
+		fd_puts(cfd, "fence=");
+		fd_putu64(cfd, sub.fence);
+		gt_put_rc(cfd, " wait=", wr);
+		gt_put_rc(cfd, " prep=", prr);
+		gt_put_rc(cfd, " rd=", rdr);
+		fd_puts(cfd, " got=0x");
+		fd_puthex(cfd, out, 8);
+		fd_puts(cfd, (wr == 0 && prr == 0 && rdr == 4 && out == 0xC0FFEE42u) ? " PASS\n" : " FAIL\n");
+	}
+
+	struct gt_gem_cls c1 = { cnew.handle, 0 }, c2 = { dnew.handle, 0 };
+	sys_ioctl(fd, GT_GEM_CLOSE, &c1);
+	sys_ioctl(fd, GT_GEM_CLOSE, &c2);
+
+	uint64_t first = 0, last = 0;
+	int ok = 1;
+	for (int i = 0; i < 32; i++) {
+		struct gt_gem_new t = { 4096, 0x20000, 0 };
+		if (sys_ioctl(fd, GT_GEM_NEW, &t) < 0) { ok = 0; break; }
+		struct gt_gem_info ti = { t.handle, 1, 0, 0, 0 };
+		if (sys_ioctl(fd, GT_GEM_INFO, &ti) < 0) { ok = 0; }
+		if (i == 0) first = ti.value;
+		last = ti.value;
+		struct gt_gem_cls tc = { t.handle, 0 };
+		sys_ioctl(fd, GT_GEM_CLOSE, &tc);
+	}
+	fd_puts(cfd, "iova_reuse first=0x");
+	fd_puthex(cfd, first, 8);
+	fd_puts(cfd, " last=0x");
+	fd_puthex(cfd, last, 8);
+	fd_puts(cfd, (ok && first == last && first != 0) ? " PASS\n" : " FAIL\n");
+	sys_close(fd);
+}
+
 static void handle_client(int cfd, int con_fd)
 {
 	char line[256];
@@ -751,6 +928,7 @@ static void handle_client(int cfd, int con_fd)
 				"  reboot              - reboot the device (reboot(2))\n"
 				"  sysctl <name|a.b>   - query named OID or numeric MIB (e.g. kern.bootargs)\n"
 				"  mem <hex> [n]    - dump n 32-bit words at virtual address\n"
+				"  gputest          - smoke-test /dev/dri/renderD128 (GET_PARAM, submit, IOVA reuse)\n"
 				"  exit             - close session (PID 1 stays alive)\n");
 		} else if (scmp(line, "fastfetch") == 0 || scmp(line, "neofetch") == 0) {
 			print_fastfetch(con_fd);
@@ -803,6 +981,8 @@ static void handle_client(int cfd, int con_fd)
 				fd_puts(cfd, ": 0x"); fd_puthex(cfd, ptr[i], 8);
 				fd_puts(cfd, "\n");
 			}
+		} else if (scmp(line, "gputest") == 0) {
+			cmd_gputest(cfd);
 		} else {
 			fd_puts(cfd, "unknown command (try 'help')\n");
 		}

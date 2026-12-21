@@ -1,0 +1,1653 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 6e66c07..0000000 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -116,6 +116,8 @@ bsd/dev/sweet_ddv_keys.c			standard
+ bsd/dev/ddv_gpu_probe.c			standard
+ bsd/dev/ddv_gpu_zap.c			standard
+ bsd/dev/ddv_gpu_cp.c			standard
++bsd/dev/ddv_gpu_core.c			standard
++bsd/dev/ddv_gpu_cdev.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+diff --git a/bsd/dev/ddv_gpu_cp.c b/bsd/dev/ddv_gpu_cp.c
+index 8c4b81b..042ded5 100644
+--- a/bsd/dev/ddv_gpu_cp.c
++++ b/bsd/dev/ddv_gpu_cp.c
+@@ -1208,6 +1208,19 @@ ddv_gpu_cp_run(uint32_t cp_mode, const uint8_t *pm4_fw, uint32_t pm4_len,
+ 		return;
+ 	}
+ 
++	/* Milestone C (mode 15): real GPU core + /dev/dri/renderD128 */
++	if (cp_mode == 15u) {
++		extern int ddv_gpu_core_start(vm_offset_t gpu, vm_offset_t smmu,
++		    vm_offset_t cb0, uint32_t *rb, uint64_t rb_pa,
++		    uint8_t *scratch, uint64_t scratch_pa, uint32_t wptr,
++		    uint64_t pm4_pa, uint32_t pm4_len,
++		    uint64_t pfp_pa, uint32_t pfp_len);
++		(void)ddv_gpu_core_start(gpu, smmu, cb0, rb, rb_pa,
++		    scratch, scratch_pa, wptr, pm4_pa, pm4_body_len,
++		    pfp_pa, pfp_body_len);
++		return;
++	}
++
+ 	/* Step 4 (B3): CP_INDIRECT_BUFFER (IB1) -> paint FB stripe + write B3 fence */
+ 	{
+ 		uint32_t *ib = (uint32_t *)(scratch + DDV_SCRATCH_IB1_OFF);
+@@ -1297,7 +1310,7 @@ ddv_b5a_emit_setup(uint32_t *ib, uint32_t *len_io)
+ {
+ 	uint32_t n = *len_io;
+ 	/* hbb=0 (SDM660 highest_bank_bit unverified; unused for TILE5_LINEAR) */
+-	const uint32_t hbb = 0u;
++	const uint32_t hbb = (DDV_A512_HIGHEST_BANK_BIT - 13u) & 0x3u;
+ 
+ 	if (n + 40u > DDV_B5A_IB1_DWORDS) {
+ 		return 0;
+diff --git a/bsd/dev/ddv_gpu_core.h b/bsd/dev/ddv_gpu_core.h
+new file mode 100644
+index 0000000..76d65db
+--- /dev/null
++++ b/bsd/dev/ddv_gpu_core.h
+@@ -0,0 +1,75 @@
++#ifndef _DDV_GPU_CORE_H_
++#define _DDV_GPU_CORE_H_
++
++#include <sys/types.h>
++#include <stdint.h>
++
++#define DDV_GPU_ID                  512u
++#define DDV_GPU_CHIP_ID_DEFAULT     0x05010200u
++#define DDV_GPU_GMEM_BASE           0x00100000ull
++#define DDV_GPU_GMEM_SIZE           0x00044000ull
++#define DDV_GPU_HIGHEST_BANK_BIT    14u
++
++#define DDV_GPU_IOVA_BASE           0x40000000ull
++#define DDV_GPU_IOVA_SIZE           0x10000000ull /* 256 MiB */
++
++#define DDV_GPU_MAX_BOS             128u
++#define DDV_GPU_MAX_QUEUES          16u
++#define DDV_GPU_MAX_BO_SIZE         (64ull * 1024ull * 1024ull)
++#define DDV_GPU_MAX_SUBMIT_BOS      64u
++#define DDV_GPU_MAX_SUBMIT_CMDS     16u
++
++struct ddv_gpu_bo_info {
++	uint32_t handle;
++	uint32_t flags;
++	uint64_t size;
++	uint64_t iova;
++	uint64_t mmap_off;
++};
++
++struct ddv_gpu_submit_cmd {
++	uint32_t type;
++	uint32_t submit_idx;
++	uint32_t submit_offset;
++	uint32_t size;
++};
++
++struct ddv_gpu_submit_bo {
++	uint32_t flags;
++	uint32_t handle;
++	uint64_t presumed;
++};
++
++int ddv_gpu_core_start(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t cb0,
++    uint32_t *rb, uint64_t rb_pa, uint8_t *scratch, uint64_t scratch_pa,
++    uint32_t wptr, uint64_t pm4_pa, uint32_t pm4_len,
++    uint64_t pfp_pa, uint32_t pfp_len);
++int ddv_gpu_core_ready(void);
++uint32_t ddv_gpu_core_chip_id(void);
++uint32_t ddv_gpu_core_faults(void);
++uint64_t ddv_gpu_core_timestamp_ns(void);
++
++int ddv_gpu_bo_alloc(uint64_t owner, uint64_t size, uint32_t flags,
++    uint32_t *handle_out);
++int ddv_gpu_bo_get_info(uint64_t owner, uint32_t handle,
++    struct ddv_gpu_bo_info *out);
++int ddv_gpu_bo_close(uint64_t owner, uint32_t handle);
++int ddv_gpu_bo_rw(uint64_t owner, uint32_t handle, uint64_t off,
++    void *buf, size_t len, int is_write);
++int ddv_gpu_bo_cpu_prep(uint64_t owner, uint32_t handle, uint32_t op,
++    int64_t tv_sec, int64_t tv_nsec);
++int ddv_gpu_bo_cpu_fini(uint64_t owner, uint32_t handle);
++void ddv_gpu_owner_cleanup(uint64_t owner);
++
++int ddv_gpu_queue_new(uint64_t owner, uint32_t prio, uint32_t *id_out);
++int ddv_gpu_queue_close(uint64_t owner, uint32_t id);
++
++int ddv_gpu_submit(uint64_t owner, uint32_t queue_id,
++    struct ddv_gpu_submit_bo *bos, uint32_t nr_bos,
++    const struct ddv_gpu_submit_cmd *cmds, uint32_t nr_cmds,
++    uint32_t *fence_out);
++int ddv_gpu_wait_fence(uint32_t fence, int64_t tv_sec, int64_t tv_nsec);
++
++extern void ddv_gpu_cdev_register(void);
++
++#endif /* _DDV_GPU_CORE_H_ */
+diff --git a/bsd/dev/ddv_gpu_core.c b/bsd/dev/ddv_gpu_core.c
+new file mode 100644
+index 0000000..50322e6
+--- /dev/null
++++ b/bsd/dev/ddv_gpu_core.c
+@@ -0,0 +1,1097 @@
++/*
++ * Milestone C: Adreno 509/512 kernel GPU core (SMMU 4K tables, IOVA free-list,
++ * ringbuffer wrap, SPI 332 fence IRQ, GEM BO manager, IB1 submission).
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++#include <dev/ddv_gpu_core.h>
++
++#ifdef ARM64_BOARD_CONFIG_SWEET
++
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern pmap_t kernel_pmap;
++extern void *kalloc_data(vm_size_t size, int flags);
++extern void kfree_data(void *ptr, vm_size_t size);
++extern int sweet_irq_register(uint32_t intid,
++    void (*handler)(uint32_t intid, void *ctx), void *ctx);
++extern void sweet_irq_unregister(uint32_t intid);
++extern int sweet_gic_enable_spi(uint32_t intid, uint32_t edge);
++extern void sweet_gic_disable_spi(uint32_t intid);
++
++#ifndef Z_WAITOK
++#define Z_WAITOK                    0x0000
++#endif
++
++/* Verified A5xx register dword offsets (ddv_gpu_cp.c) */
++#define A5XX_RBBM_INT_CLEAR_CMD     0x037u
++#define A5XX_RBBM_INT_0_MASK        0x038u
++#define A5XX_RBBM_INT_0_STATUS      0x4E1u
++#define A5XX_RBBM_STATUS            0x4F5u
++#define A5XX_CP_RB_RPTR             0x806u
++#define A5XX_CP_RB_WPTR             0x807u
++#define A5XX_CP_HW_FAULT            0xB1Au
++#define A5XX_CP_PROTECT_STATUS      0xB1Cu
++
++#define DDV_RB_DWORDS               8192u
++#define DDV_CORE_FENCE_OFF          0x120ull
++#define DDV_FB_BASE_PA              0x9D400000ull
++#define DDV_FB_MAP_LEN              0x01000000ull
++#define DDV_GPU_IRQ_INTID           332u
++#define DDV_INT_CACHE_FLUSH_TS      (1u << 20)
++
++/* SMMU v2 CB0 offsets */
++#define SMMU_CB_TTBR0               0x020u
++#define SMMU_CB_FSR                 0x058u
++#define SMMU_CB_TLBIALL             0x618u
++#define SMMU_CB_TLBSYNC             0x7F0u
++#define SMMU_CB_TLBSTATUS           0x7F4u
++#define SMMU_sGFSR                  0x048u
++
++/* PM4 Type 7 opcodes */
++#define CP_NOP                      0x10u
++#define CP_WAIT_MEM_WRITES          0x12u
++#define CP_WAIT_FOR_IDLE            0x26u
++#define CP_INDIRECT_BUFFER_PFE      0x3Fu
++#define CP_EVENT_WRITE              0x46u
++#define A5XX_CACHE_FLUSH_TS         4u
++
++/* MSM PREP flags */
++#define DDV_PREP_READ               0x01u
++#define DDV_PREP_WRITE              0x02u
++#define DDV_PREP_NOSYNC             0x04u
++
++/* SMMU v2 4K granule descriptors (AttrIndx 0 = NC) */
++#define DDV_PTE_TABLE(p)            (((uint64_t)(p) & 0x0000fffffffff000ull) | 0x3ull)
++#define DDV_PTE_BLOCK_2M(p) \
++	(((uint64_t)(p) & 0x0000ffffffe00000ull) | \
++	 (2ull << 8) | (1ull << 10) | (1ull << 53) | (1ull << 54) | 0x1ull)
++#define DDV_PTE_PAGE_4K(p) \
++	(((uint64_t)(p) & 0x0000fffffffff000ull) | \
++	 (2ull << 8) | (1ull << 10) | (1ull << 53) | (1ull << 54) | 0x3ull)
++
++#define DDV_MAX_L2_HI               4u
++#define DDV_MAX_L3_GEM              128u /* 128 * 2 MiB = 256 MiB */
++#define DDV_MAX_FREE_RANGES         512u
++#define DDV_SPURIOUS_STORM_LIMIT    64u
++
++struct ddv_iova_range {
++	uint64_t start;
++	uint64_t size;
++};
++
++struct ddv_bo {
++	int used;
++	uint32_t handle;
++	uint32_t flags;
++	uint64_t owner;
++	void *va;
++	uint64_t alloc_size;
++	uint64_t size;
++	uint64_t iova;
++	uint32_t last_fence;
++};
++
++struct ddv_queue {
++	int used;
++	uint32_t id;
++	uint32_t prio;
++	uint64_t owner;
++};
++
++LCK_GRP_DECLARE(ddv_gpu_lck_grp, "ddv_gpu");
++LCK_MTX_DECLARE(ddv_gpu_mtx, &ddv_gpu_lck_grp);
++
++static uint64_t ddv_l1[512] __attribute__((aligned(4096)));
++static uint64_t ddv_l2_gem[512] __attribute__((aligned(4096)));
++static uint64_t ddv_l2_hi[DDV_MAX_L2_HI][512] __attribute__((aligned(4096)));
++static uint32_t ddv_l2_hi_l1idx[DDV_MAX_L2_HI];
++static uint32_t ddv_l2_hi_used;
++static uint64_t ddv_l3_gem[DDV_MAX_L3_GEM][512] __attribute__((aligned(4096)));
++
++static struct ddv_iova_range g_free[DDV_MAX_FREE_RANGES];
++static uint32_t g_nfree;
++static struct ddv_bo g_bos[DDV_GPU_MAX_BOS];
++static struct ddv_queue g_queues[DDV_GPU_MAX_QUEUES];
++static uint32_t g_next_handle = 1u;
++static uint32_t g_next_qid = 1u;
++
++static int g_ready;
++static vm_offset_t g_gpu;
++static vm_offset_t g_smmu;
++static vm_offset_t g_cb0;
++static uint32_t *g_rb;
++static uint8_t *g_scratch;
++static uint64_t g_scratch_pa;
++static uint32_t g_wptr;
++static uint32_t g_last_fence;
++static volatile uint32_t g_completed_fence;
++static volatile uint32_t g_faults;
++static volatile uint32_t g_spur_consec;
++static volatile uint32_t g_irq_disabled;
++static uint32_t g_chip_id = DDV_GPU_CHIP_ID_DEFAULT;
++static uint64_t g_boot_abs;
++static int g_fence_chan;
++
++static inline void
++ddv_mb(void)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static inline uint32_t
++ddv_rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++ddv_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(base + off) = val;
++}
++
++static inline uint32_t
++ddv_reg_rd(uint32_t reg)
++{
++	return ddv_rd(g_gpu, reg << 2);
++}
++
++static inline void
++ddv_reg_wr(uint32_t reg, uint32_t val)
++{
++	ddv_wr(g_gpu, reg << 2, val);
++}
++
++static inline void
++ddv_wr64(vm_offset_t base, uint32_t off, uint64_t val)
++{
++	*(volatile uint64_t *)(base + off) = val;
++}
++
++static inline uint64_t
++ddv_rd64(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint64_t *)(base + off);
++}
++
++static void
++ddv_udelay(uint32_t us)
++{
++	uint64_t freq = 0ull, s = 0ull, n = 0ull, ticks;
++
++	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
++	if (freq == 0ull) {
++		freq = 19200000ull;
++	}
++	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(s));
++	ticks = (freq * (uint64_t)us + 999999ull) / 1000000ull;
++	do {
++		__asm__ volatile("mrs %0, cntvct_el0" : "=r"(n));
++	} while ((n - s) < ticks);
++}
++
++static void
++ddv_dcache_clean(const void *addr, uint64_t len)
++{
++	uint64_t p = (uint64_t)(uintptr_t)addr & ~63ull;
++	uint64_t end = ((uint64_t)(uintptr_t)addr + len + 63ull) & ~63ull;
++
++	for (; p < end; p += 64ull) {
++		__asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
++	}
++	ddv_mb();
++}
++
++static void
++ddv_dcache_inval(const void *addr, uint64_t len)
++{
++	uint64_t p = (uint64_t)(uintptr_t)addr & ~63ull;
++	uint64_t end = ((uint64_t)(uintptr_t)addr + len + 63ull) & ~63ull;
++
++	for (; p < end; p += 64ull) {
++		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
++	}
++	ddv_mb();
++}
++
++static uint64_t
++ddv_va_to_pa(vm_offset_t va)
++{
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)va);
++
++	if (pn == 0) {
++		return 0ull;
++	}
++	return ((uint64_t)pn << PAGE_SHIFT) | ((uint64_t)va & (uint64_t)PAGE_MASK);
++}
++
++static inline uint32_t
++ddv_pm4_parity(uint32_t v)
++{
++	return (1u - ((uint32_t)__builtin_popcount(v) & 1u)) & 1u;
++}
++
++static inline uint32_t
++ddv_type7(uint32_t op, uint32_t cnt)
++{
++	op &= 0x7fu;
++	cnt &= 0x7fffu;
++	return (7u << 28) | (op << 16) | (ddv_pm4_parity(op) << 23) |
++	       cnt | (ddv_pm4_parity(cnt) << 15);
++}
++
++static void
++ddv_smmu_tlbi_all(void)
++{
++	uint32_t i;
++
++	ddv_mb();
++	ddv_wr(g_cb0, SMMU_CB_TLBIALL, 0u);
++	ddv_mb();
++	ddv_wr(g_cb0, SMMU_CB_TLBSYNC, 0u);
++	for (i = 0u; i < 2000u; i++) {
++		if ((ddv_rd(g_cb0, SMMU_CB_TLBSTATUS) & 1u) == 0u) {
++			break;
++		}
++		ddv_udelay(1u);
++	}
++}
++
++static int
++ddv_smmu_map_id_range(uint64_t pa, uint64_t len)
++{
++	uint64_t cur = pa & ~0x1fffffull;
++	uint64_t end = (pa + len + 0x1fffffull) & ~0x1fffffull;
++
++	for (; cur < end; cur += 0x200000ull) {
++		uint32_t l1i = (uint32_t)((cur >> 30) & 0x1ffu);
++		uint32_t l2i = (uint32_t)((cur >> 21) & 0x1ffu);
++		uint64_t *l2 = NULL;
++		uint32_t s;
++
++		if (l1i == 1u) {
++			return EINVAL; /* reserved for GEM IOVA window */
++		}
++		for (s = 0u; s < ddv_l2_hi_used; s++) {
++			if (ddv_l2_hi_l1idx[s] == l1i) {
++				l2 = ddv_l2_hi[s];
++				break;
++			}
++		}
++		if (l2 == NULL) {
++			uint64_t l2_pa;
++			if (ddv_l2_hi_used >= DDV_MAX_L2_HI) {
++				return ENOMEM;
++			}
++			s = ddv_l2_hi_used++;
++			l2 = ddv_l2_hi[s];
++			ddv_l2_hi_l1idx[s] = l1i;
++			l2_pa = ddv_va_to_pa((vm_offset_t)l2);
++			if (l2_pa == 0ull) {
++				return ENOMEM;
++			}
++			ddv_l1[l1i] = DDV_PTE_TABLE(l2_pa);
++		}
++		l2[l2i] = DDV_PTE_BLOCK_2M(cur);
++	}
++	return 0;
++}
++
++static int
++ddv_smmu_map_gem_va(uint64_t iova, vm_offset_t va, uint64_t size)
++{
++	uint64_t off;
++
++	for (off = 0ull; off < size; off += 4096ull) {
++		uint64_t a = iova + off;
++		uint64_t rel = a - DDV_GPU_IOVA_BASE;
++		uint32_t l2i = (uint32_t)(rel >> 21);
++		uint32_t l3i = (uint32_t)((rel >> 12) & 0x1ffu);
++		uint64_t pa = ddv_va_to_pa(va + (vm_offset_t)off);
++
++		if (l2i >= DDV_MAX_L3_GEM || pa == 0ull) {
++			return ENOMEM;
++		}
++		ddv_l3_gem[l2i][l3i] = DDV_PTE_PAGE_4K(pa);
++		ddv_dcache_clean(&ddv_l3_gem[l2i][l3i], 8ull);
++	}
++	ddv_smmu_tlbi_all();
++	return 0;
++}
++
++static void
++ddv_smmu_unmap_gem(uint64_t iova, uint64_t size)
++{
++	uint64_t off;
++
++	for (off = 0ull; off < size; off += 4096ull) {
++		uint64_t rel = (iova + off) - DDV_GPU_IOVA_BASE;
++		uint32_t l2i = (uint32_t)(rel >> 21);
++		uint32_t l3i = (uint32_t)((rel >> 12) & 0x1ffu);
++
++		if (l2i < DDV_MAX_L3_GEM) {
++			ddv_l3_gem[l2i][l3i] = 0ull;
++			ddv_dcache_clean(&ddv_l3_gem[l2i][l3i], 8ull);
++		}
++	}
++	ddv_smmu_tlbi_all();
++}
++
++static uint64_t
++ddv_iova_alloc_locked(uint64_t size)
++{
++	uint32_t i, j;
++
++	for (i = 0u; i < g_nfree; i++) {
++		if (g_free[i].size >= size) {
++			uint64_t addr = g_free[i].start;
++			g_free[i].start += size;
++			g_free[i].size -= size;
++			if (g_free[i].size == 0ull) {
++				for (j = i + 1u; j < g_nfree; j++) {
++					g_free[j - 1u] = g_free[j];
++				}
++				g_nfree--;
++			}
++			return addr;
++		}
++	}
++	return 0ull;
++}
++
++static void
++ddv_iova_free_locked(uint64_t start, uint64_t size)
++{
++	uint32_t i, j;
++
++	if (size == 0ull) {
++		return;
++	}
++	for (i = 0u; i < g_nfree; i++) {
++		if (g_free[i].start > start) {
++			break;
++		}
++	}
++	/* Coalesce left */
++	if (i > 0u && g_free[i - 1u].start + g_free[i - 1u].size == start) {
++		g_free[i - 1u].size += size;
++		/* Also coalesce right if adjacent */
++		if (i < g_nfree &&
++		    g_free[i - 1u].start + g_free[i - 1u].size == g_free[i].start) {
++			g_free[i - 1u].size += g_free[i].size;
++			for (j = i + 1u; j < g_nfree; j++) {
++				g_free[j - 1u] = g_free[j];
++			}
++			g_nfree--;
++		}
++		return;
++	}
++	/* Coalesce right */
++	if (i < g_nfree && start + size == g_free[i].start) {
++		g_free[i].start = start;
++		g_free[i].size += size;
++		return;
++	}
++	if (g_nfree >= DDV_MAX_FREE_RANGES) {
++		return;
++	}
++	for (j = g_nfree; j > i; j--) {
++		g_free[j] = g_free[j - 1u];
++	}
++	g_free[i].start = start;
++	g_free[i].size = size;
++	g_nfree++;
++}
++
++static uint32_t
++ddv_read_fence_hw(void)
++{
++	ddv_dcache_inval(g_scratch + DDV_CORE_FENCE_OFF, 64ull);
++	return *(const volatile uint32_t *)(g_scratch + DDV_CORE_FENCE_OFF);
++}
++
++static void
++ddv_fence_refresh(void)
++{
++	uint32_t hw = ddv_read_fence_hw();
++
++	if (hw > g_completed_fence && hw <= g_last_fence) {
++		__atomic_store_n(&g_completed_fence, hw, __ATOMIC_RELEASE);
++	}
++}
++
++static void
++ddv_core_irq_handler(uint32_t intid, void *ctx __unused)
++{
++	uint32_t st, clr;
++
++	(void)intid;
++	if (!g_ready) {
++		return;
++	}
++	st = ddv_reg_rd(A5XX_RBBM_INT_0_STATUS);
++	clr = st & DDV_INT_CACHE_FLUSH_TS;
++	if (clr != 0u) {
++		g_spur_consec = 0u;
++		ddv_reg_wr(A5XX_RBBM_INT_CLEAR_CMD, clr);
++		(void)ddv_reg_rd(A5XX_RBBM_INT_0_STATUS);
++		ddv_mb();
++		thread_wakeup(&g_fence_chan);
++	} else {
++		g_spur_consec++;
++		if (g_spur_consec >= DDV_SPURIOUS_STORM_LIMIT) {
++			g_irq_disabled = 1u;
++			ddv_reg_wr(A5XX_RBBM_INT_0_MASK, 0u);
++			ddv_reg_wr(A5XX_RBBM_INT_CLEAR_CMD, 0xffffffffu);
++			(void)ddv_reg_rd(A5XX_RBBM_INT_0_STATUS);
++			ddv_mb();
++			sweet_gic_disable_spi(DDV_GPU_IRQ_INTID);
++		}
++	}
++}
++
++static uint64_t
++ddv_timespec_to_ns(int64_t tv_sec, int64_t tv_nsec, int *err_out)
++{
++	if (tv_sec < 0 || tv_nsec < 0 || tv_nsec >= 1000000000LL) {
++		*err_out = EINVAL;
++		return 0ull;
++	}
++	*err_out = 0;
++	if (tv_sec > 3600LL) {
++		return 3600ull * 1000000000ull;
++	}
++	return (uint64_t)tv_sec * 1000000000ull + (uint64_t)tv_nsec;
++}
++
++static int
++ddv_rb_reserve_locked(uint32_t need)
++{
++	uint32_t i;
++
++	if (need == 0u || need >= (DDV_RB_DWORDS - 1u)) {
++		return EINVAL;
++	}
++	for (i = 0u; i < 2000u; i++) {
++		uint32_t rptr = ddv_reg_rd(A5XX_CP_RB_RPTR);
++
++		if (rptr >= DDV_RB_DWORDS) {
++			return EIO;
++		}
++		if (g_wptr >= rptr) {
++			uint32_t tail = DDV_RB_DWORDS - g_wptr;
++			if ((rptr == 0u && tail > need) || (rptr > 0u && tail >= need)) {
++				return 0;
++			}
++			/* Wrap only when rptr > need so 0..need-1 stays behind rptr */
++			if (rptr > need) {
++				uint32_t pad = tail;
++				uint32_t k;
++
++				g_rb[g_wptr] = ddv_type7(CP_NOP, pad - 1u);
++				for (k = 1u; k < pad; k++) {
++					g_rb[g_wptr + k] = 0u;
++				}
++				ddv_dcache_clean(&g_rb[g_wptr], (uint64_t)pad * 4ull);
++				g_wptr = 0u;
++				ddv_reg_wr(A5XX_CP_RB_WPTR, 0u);
++				ddv_mb();
++				return 0;
++			}
++		} else {
++			if ((rptr - g_wptr - 1u) >= need) {
++				return 0;
++			}
++		}
++		ddv_udelay(250u);
++	}
++	return EBUSY;
++}
++
++static struct ddv_bo *
++ddv_bo_find_locked(uint64_t owner, uint32_t handle)
++{
++	uint32_t i;
++
++	if (handle == 0u) {
++		return NULL;
++	}
++	for (i = 0u; i < DDV_GPU_MAX_BOS; i++) {
++		if (g_bos[i].used && g_bos[i].handle == handle &&
++		    (owner == 0ull || g_bos[i].owner == owner)) {
++			return &g_bos[i];
++		}
++	}
++	return NULL;
++}
++
++int
++ddv_gpu_core_start(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t cb0,
++    uint32_t *rb, uint64_t rb_pa, uint8_t *scratch, uint64_t scratch_pa,
++    uint32_t wptr, uint64_t pm4_pa, uint32_t pm4_len,
++    uint64_t pfp_pa, uint32_t pfp_len)
++{
++	uint64_t l1_pa, l2_gem_pa, old_ttbr0, new_ttbr0, asid_bits;
++	uint32_t i, rptr_now;
++	int err;
++
++	if (g_ready) {
++		return 0;
++	}
++	(void)PE_parse_boot_argn("ddvgpuchipid", &g_chip_id, sizeof(g_chip_id));
++
++	g_gpu = gpu;
++	g_smmu = smmu;
++	g_cb0 = cb0;
++	g_rb = rb;
++	g_scratch = scratch;
++	g_scratch_pa = scratch_pa;
++	g_wptr = wptr & (DDV_RB_DWORDS - 1u);
++	g_boot_abs = mach_absolute_time();
++
++	/* Ensure CP_ME_INIT + CP_SET_SECURE_MODE + CP_MEM_WRITE drained */
++	for (i = 0u; i < 500u; i++) {
++		rptr_now = ddv_reg_rd(A5XX_CP_RB_RPTR);
++		if (rptr_now == g_wptr) {
++			break;
++		}
++		ddv_udelay(1000u);
++	}
++	if (rptr_now != g_wptr) {
++		printf("DDV GPU CORE: RB not drained (rptr=%u wptr=%u)\n",
++		    rptr_now, g_wptr);
++		return EIO;
++	}
++
++	bzero(ddv_l1, sizeof(ddv_l1));
++	bzero(ddv_l2_gem, sizeof(ddv_l2_gem));
++	bzero(ddv_l2_hi, sizeof(ddv_l2_hi));
++	bzero(ddv_l3_gem, sizeof(ddv_l3_gem));
++	ddv_l2_hi_used = 0u;
++
++	/* Wire L1[1] -> 256 MiB GEM window (4K pages) */
++	l2_gem_pa = ddv_va_to_pa((vm_offset_t)ddv_l2_gem);
++	l1_pa = ddv_va_to_pa((vm_offset_t)ddv_l1);
++	if (l1_pa == 0ull || l2_gem_pa == 0ull) {
++		printf("DDV GPU CORE: page table PA lookup failed\n");
++		return ENOMEM;
++	}
++	for (i = 0u; i < DDV_MAX_L3_GEM; i++) {
++		uint64_t l3_pa = ddv_va_to_pa((vm_offset_t)ddv_l3_gem[i]);
++		if (l3_pa == 0ull) {
++			return ENOMEM;
++		}
++		ddv_l2_gem[i] = DDV_PTE_TABLE(l3_pa);
++	}
++	ddv_l1[1] = DDV_PTE_TABLE(l2_gem_pa);
++
++	err = ddv_smmu_map_id_range(rb_pa, 0x8000ull);
++	err |= ddv_smmu_map_id_range(pm4_pa, pm4_len);
++	err |= ddv_smmu_map_id_range(pfp_pa, pfp_len);
++	err |= ddv_smmu_map_id_range(scratch_pa, 0x8000ull);
++	err |= ddv_smmu_map_id_range(DDV_FB_BASE_PA, DDV_FB_MAP_LEN);
++	if (err != 0) {
++		printf("DDV GPU CORE: SMMU identity map failed (%d)\n", err);
++		return err;
++	}
++	ddv_dcache_clean(ddv_l1, sizeof(ddv_l1));
++	ddv_dcache_clean(ddv_l2_gem, sizeof(ddv_l2_gem));
++	ddv_dcache_clean(ddv_l2_hi, sizeof(ddv_l2_hi));
++	ddv_dcache_clean(ddv_l3_gem, sizeof(ddv_l3_gem));
++
++	old_ttbr0 = ddv_rd64(g_cb0, SMMU_CB_TTBR0);
++	asid_bits = old_ttbr0 & 0xffff000000000000ull;
++	new_ttbr0 = asid_bits | (l1_pa & 0x0000ffffffffffffull);
++	ddv_wr64(g_cb0, SMMU_CB_TTBR0, new_ttbr0);
++	ddv_smmu_tlbi_all();
++
++	g_free[0].start = DDV_GPU_IOVA_BASE;
++	g_free[0].size = DDV_GPU_IOVA_SIZE;
++	g_nfree = 1u;
++	*(volatile uint32_t *)(g_scratch + DDV_CORE_FENCE_OFF) = 0u;
++	ddv_dcache_clean(g_scratch + DDV_CORE_FENCE_OFF, 64ull);
++
++	g_last_fence = 0u;
++	g_completed_fence = 0u;
++	g_faults = 0u;
++	g_spur_consec = 0u;
++	g_irq_disabled = 0u;
++	g_ready = 1;
++
++	ddv_reg_wr(A5XX_RBBM_INT_0_MASK, 0u);
++	ddv_reg_wr(A5XX_RBBM_INT_CLEAR_CMD, 0xffffffffu);
++	if (sweet_irq_register(DDV_GPU_IRQ_INTID, ddv_core_irq_handler, NULL) == 0 &&
++	    sweet_gic_enable_spi(DDV_GPU_IRQ_INTID, 0u) == 0) {
++		ddv_reg_wr(A5XX_RBBM_INT_0_MASK, DDV_INT_CACHE_FLUSH_TS);
++		ddv_mb();
++	} else {
++		g_irq_disabled = 1u;
++		printf("DDV GPU CORE: IRQ register failed, poll fallback active\n");
++	}
++
++	ddv_gpu_cdev_register();
++	printf("DDV GPU CORE: READY chip_id=%#x iova=[%#llx..%#llx) wptr=%u irq=%s\n",
++	    g_chip_id, (unsigned long long)DDV_GPU_IOVA_BASE,
++	    (unsigned long long)(DDV_GPU_IOVA_BASE + DDV_GPU_IOVA_SIZE),
++	    g_wptr, g_irq_disabled ? "poll" : "spi332");
++	return 0;
++}
++
++int ddv_gpu_core_ready(void) { return g_ready; }
++uint32_t ddv_gpu_core_chip_id(void) { return g_chip_id; }
++uint32_t ddv_gpu_core_faults(void) { return g_faults; }
++
++uint64_t
++ddv_gpu_core_timestamp_ns(void)
++{
++	uint64_t ns = 0ull;
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - g_boot_abs, &ns);
++	return ns;
++}
++
++int
++ddv_gpu_bo_alloc(uint64_t owner, uint64_t size, uint32_t flags,
++    uint32_t *handle_out)
++{
++	uint64_t alloc_sz, iova;
++	void *va;
++	uint32_t i;
++	int err;
++
++	if (!g_ready || handle_out == NULL || size == 0ull || size > DDV_GPU_MAX_BO_SIZE) {
++		return EINVAL;
++	}
++	/* XNU arm64 PAGE_SIZE is 16 KiB; round so allocations stay >= 4 KiB aligned */
++	alloc_sz = (size + 0x3fffull) & ~0x3fffull;
++	if (alloc_sz == 0ull || alloc_sz > DDV_GPU_MAX_BO_SIZE) {
++		return EINVAL;
++	}
++	va = kalloc_data((vm_size_t)alloc_sz, Z_WAITOK);
++	if (va == NULL) {
++		return ENOMEM;
++	}
++	if (((uintptr_t)va & 0xfffull) != 0ull) {
++		kfree_data(va, (vm_size_t)alloc_sz);
++		return ENOMEM;
++	}
++	bzero(va, (size_t)alloc_sz);
++	ddv_dcache_clean(va, alloc_sz);
++
++	lck_mtx_lock(&ddv_gpu_mtx);
++	for (i = 0u; i < DDV_GPU_MAX_BOS; i++) {
++		if (!g_bos[i].used) {
++			break;
++		}
++	}
++	if (i >= DDV_GPU_MAX_BOS) {
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		kfree_data(va, (vm_size_t)alloc_sz);
++		return ENOSPC;
++	}
++	iova = ddv_iova_alloc_locked(alloc_sz);
++	if (iova == 0ull) {
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		kfree_data(va, (vm_size_t)alloc_sz);
++		return ENOMEM;
++	}
++	err = ddv_smmu_map_gem_va(iova, (vm_offset_t)va, alloc_sz);
++	if (err != 0) {
++		ddv_iova_free_locked(iova, alloc_sz);
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		kfree_data(va, (vm_size_t)alloc_sz);
++		return err;
++	}
++	g_bos[i].used = 1;
++	g_bos[i].handle = g_next_handle++;
++	if (g_next_handle == 0u) {
++		g_next_handle = 1u;
++	}
++	g_bos[i].flags = flags;
++	g_bos[i].owner = owner;
++	g_bos[i].va = va;
++	g_bos[i].alloc_size = alloc_sz;
++	g_bos[i].size = size;
++	g_bos[i].iova = iova;
++	g_bos[i].last_fence = 0u;
++	*handle_out = g_bos[i].handle;
++	lck_mtx_unlock(&ddv_gpu_mtx);
++	return 0;
++}
++
++int
++ddv_gpu_bo_get_info(uint64_t owner, uint32_t handle, struct ddv_gpu_bo_info *out)
++{
++	struct ddv_bo *bo;
++
++	if (out == NULL) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&ddv_gpu_mtx);
++	bo = ddv_bo_find_locked(owner, handle);
++	if (bo == NULL) {
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		return ENOENT;
++	}
++	out->handle = bo->handle;
++	out->flags = bo->flags;
++	out->size = bo->size;
++	out->iova = bo->iova;
++	out->mmap_off = (uint64_t)bo->handle << 32;
++	lck_mtx_unlock(&ddv_gpu_mtx);
++	return 0;
++}
++
++static void
++ddv_bo_free_locked(struct ddv_bo *bo)
++{
++	if (bo->last_fence != 0u) {
++		ddv_fence_refresh();
++		if (g_completed_fence < bo->last_fence) {
++			uint32_t f = bo->last_fence;
++			lck_mtx_unlock(&ddv_gpu_mtx);
++			(void)ddv_gpu_wait_fence(f, 2, 0);
++			lck_mtx_lock(&ddv_gpu_mtx);
++		}
++	}
++	ddv_smmu_unmap_gem(bo->iova, bo->alloc_size);
++	ddv_iova_free_locked(bo->iova, bo->alloc_size);
++	kfree_data(bo->va, (vm_size_t)bo->alloc_size);
++	bzero(bo, sizeof(*bo));
++}
++
++int
++ddv_gpu_bo_close(uint64_t owner, uint32_t handle)
++{
++	struct ddv_bo *bo;
++
++	lck_mtx_lock(&ddv_gpu_mtx);
++	bo = ddv_bo_find_locked(owner, handle);
++	if (bo == NULL) {
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		return ENOENT;
++	}
++	ddv_bo_free_locked(bo);
++	lck_mtx_unlock(&ddv_gpu_mtx);
++	return 0;
++}
++
++void
++ddv_gpu_owner_cleanup(uint64_t owner)
++{
++	uint32_t i;
++
++	lck_mtx_lock(&ddv_gpu_mtx);
++	for (i = 0u; i < DDV_GPU_MAX_BOS; i++) {
++		if (g_bos[i].used && g_bos[i].owner == owner) {
++			ddv_bo_free_locked(&g_bos[i]);
++		}
++	}
++	for (i = 0u; i < DDV_GPU_MAX_QUEUES; i++) {
++		if (g_queues[i].used && g_queues[i].owner == owner) {
++			bzero(&g_queues[i], sizeof(g_queues[i]));
++		}
++	}
++	lck_mtx_unlock(&ddv_gpu_mtx);
++}
++
++int
++ddv_gpu_bo_rw(uint64_t owner, uint32_t handle, uint64_t off,
++    void *buf, size_t len, int is_write)
++{
++	struct ddv_bo *bo;
++	uint8_t *p;
++
++	if (len == 0u || buf == NULL) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&ddv_gpu_mtx);
++	bo = ddv_bo_find_locked(owner, handle);
++	if (bo == NULL) {
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		return ENOENT;
++	}
++	if (off > bo->size || (uint64_t)len > bo->size - off) {
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		return EINVAL;
++	}
++	p = (uint8_t *)bo->va + off;
++	if (is_write) {
++		memcpy(p, buf, len);
++		ddv_dcache_clean(p, len);
++	} else {
++		ddv_dcache_inval(p, len);
++		memcpy(buf, p, len);
++	}
++	lck_mtx_unlock(&ddv_gpu_mtx);
++	return 0;
++}
++
++int
++ddv_gpu_bo_cpu_prep(uint64_t owner, uint32_t handle, uint32_t op,
++    int64_t tv_sec, int64_t tv_nsec)
++{
++	struct ddv_bo *bo;
++	uint32_t fence;
++	void *va;
++	uint64_t sz;
++	int err = 0;
++
++	lck_mtx_lock(&ddv_gpu_mtx);
++	bo = ddv_bo_find_locked(owner, handle);
++	if (bo == NULL) {
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		return ENOENT;
++	}
++	fence = bo->last_fence;
++	va = bo->va;
++	sz = bo->alloc_size;
++	lck_mtx_unlock(&ddv_gpu_mtx);
++
++	if (fence != 0u) {
++		ddv_fence_refresh();
++		if (__atomic_load_n(&g_completed_fence, __ATOMIC_ACQUIRE) < fence) {
++			if ((op & DDV_PREP_NOSYNC) != 0u) {
++				return EBUSY;
++			}
++			err = ddv_gpu_wait_fence(fence, tv_sec, tv_nsec);
++			if (err != 0) {
++				return err;
++			}
++		}
++	}
++	if ((op & (DDV_PREP_READ | DDV_PREP_WRITE)) != 0u) {
++		ddv_dcache_inval(va, sz);
++	}
++	return 0;
++}
++
++int
++ddv_gpu_bo_cpu_fini(uint64_t owner, uint32_t handle)
++{
++	struct ddv_bo *bo;
++
++	lck_mtx_lock(&ddv_gpu_mtx);
++	bo = ddv_bo_find_locked(owner, handle);
++	if (bo == NULL) {
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		return ENOENT;
++	}
++	ddv_dcache_clean(bo->va, bo->alloc_size);
++	lck_mtx_unlock(&ddv_gpu_mtx);
++	return 0;
++}
++
++int
++ddv_gpu_queue_new(uint64_t owner, uint32_t prio, uint32_t *id_out)
++{
++	uint32_t i;
++
++	if (id_out == NULL) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&ddv_gpu_mtx);
++	for (i = 0u; i < DDV_GPU_MAX_QUEUES; i++) {
++		if (!g_queues[i].used) {
++			g_queues[i].used = 1;
++			g_queues[i].id = g_next_qid++;
++			if (g_next_qid == 0u) {
++				g_next_qid = 1u;
++			}
++			g_queues[i].prio = prio;
++			g_queues[i].owner = owner;
++			*id_out = g_queues[i].id;
++			lck_mtx_unlock(&ddv_gpu_mtx);
++			return 0;
++		}
++	}
++	lck_mtx_unlock(&ddv_gpu_mtx);
++	return ENOSPC;
++}
++
++int
++ddv_gpu_queue_close(uint64_t owner, uint32_t id)
++{
++	uint32_t i;
++
++	lck_mtx_lock(&ddv_gpu_mtx);
++	for (i = 0u; i < DDV_GPU_MAX_QUEUES; i++) {
++		if (g_queues[i].used && g_queues[i].id == id && g_queues[i].owner == owner) {
++			bzero(&g_queues[i], sizeof(g_queues[i]));
++			lck_mtx_unlock(&ddv_gpu_mtx);
++			return 0;
++		}
++	}
++	lck_mtx_unlock(&ddv_gpu_mtx);
++	return ENOENT;
++}
++
++int
++ddv_gpu_submit(uint64_t owner, uint32_t queue_id __unused,
++    struct ddv_gpu_submit_bo *bos, uint32_t nr_bos,
++    const struct ddv_gpu_submit_cmd *cmds, uint32_t nr_cmds,
++    uint32_t *fence_out)
++{
++	struct ddv_bo *bptrs[DDV_GPU_MAX_SUBMIT_BOS];
++	uint32_t i, need, start_wptr, fence;
++	uint64_t fence_pa;
++	int err;
++
++	if (!g_ready || fence_out == NULL ||
++	    nr_bos == 0u || nr_bos > DDV_GPU_MAX_SUBMIT_BOS ||
++	    nr_cmds == 0u || nr_cmds > DDV_GPU_MAX_SUBMIT_CMDS) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&ddv_gpu_mtx);
++	for (i = 0u; i < nr_bos; i++) {
++		bptrs[i] = ddv_bo_find_locked(owner, bos[i].handle);
++		if (bptrs[i] == NULL) {
++			lck_mtx_unlock(&ddv_gpu_mtx);
++			return ENOENT;
++		}
++		bos[i].presumed = bptrs[i]->iova;
++	}
++	for (i = 0u; i < nr_cmds; i++) {
++		struct ddv_bo *cbo;
++		if (cmds[i].submit_idx >= nr_bos || cmds[i].size == 0u ||
++		    (cmds[i].size & 3u) != 0u || (cmds[i].submit_offset & 3u) != 0u) {
++			lck_mtx_unlock(&ddv_gpu_mtx);
++			return EINVAL;
++		}
++		cbo = bptrs[cmds[i].submit_idx];
++		if ((uint64_t)cmds[i].submit_offset > cbo->size ||
++		    (uint64_t)cmds[i].size > cbo->size - (uint64_t)cmds[i].submit_offset) {
++			lck_mtx_unlock(&ddv_gpu_mtx);
++			return EINVAL;
++		}
++	}
++	/* Clean all referenced BOs before handing them to the GPU */
++	for (i = 0u; i < nr_bos; i++) {
++		ddv_dcache_clean(bptrs[i]->va, bptrs[i]->alloc_size);
++	}
++
++	/* 4 dwords per IB1 + WFI(1) + WAIT_MEM_WRITES(1) + CACHE_FLUSH_TS(5) */
++	need = nr_cmds * 4u + 7u;
++	err = ddv_rb_reserve_locked(need);
++	if (err != 0) {
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		return err;
++	}
++
++	start_wptr = g_wptr;
++	fence = ++g_last_fence;
++	if (fence == 0u) {
++		fence = ++g_last_fence;
++	}
++	fence_pa = g_scratch_pa + DDV_CORE_FENCE_OFF;
++
++	for (i = 0u; i < nr_cmds; i++) {
++		uint64_t ib_iova = bptrs[cmds[i].submit_idx]->iova + cmds[i].submit_offset;
++		g_rb[g_wptr++] = ddv_type7(CP_INDIRECT_BUFFER_PFE, 3u);
++		g_rb[g_wptr++] = (uint32_t)(ib_iova & 0xffffffffull);
++		g_rb[g_wptr++] = (uint32_t)(ib_iova >> 32);
++		g_rb[g_wptr++] = cmds[i].size >> 2;
++	}
++	g_rb[g_wptr++] = ddv_type7(CP_WAIT_FOR_IDLE, 0u);
++	g_rb[g_wptr++] = ddv_type7(CP_WAIT_MEM_WRITES, 0u);
++	g_rb[g_wptr++] = ddv_type7(CP_EVENT_WRITE, 4u);
++	g_rb[g_wptr++] = A5XX_CACHE_FLUSH_TS | (1u << 31);
++	g_rb[g_wptr++] = (uint32_t)(fence_pa & 0xffffffffull);
++	g_rb[g_wptr++] = (uint32_t)(fence_pa >> 32);
++	g_rb[g_wptr++] = fence;
++
++	ddv_dcache_clean(&g_rb[start_wptr], (uint64_t)need * 4ull);
++	if (g_wptr >= DDV_RB_DWORDS) {
++		g_wptr = 0u;
++	}
++	ddv_reg_wr(A5XX_CP_RB_WPTR, g_wptr);
++	ddv_mb();
++
++	for (i = 0u; i < nr_bos; i++) {
++		bptrs[i]->last_fence = fence;
++	}
++	*fence_out = fence;
++	lck_mtx_unlock(&ddv_gpu_mtx);
++	return 0;
++}
++
++int
++ddv_gpu_wait_fence(uint32_t fence, int64_t tv_sec, int64_t tv_nsec)
++{
++	uint64_t ns, start, now, limit, step_dl;
++	uint32_t max_fence;
++	int err = 0;
++
++	if (!g_ready) {
++		return ENODEV;
++	}
++	if (fence == 0u) {
++		return 0;
++	}
++	lck_mtx_lock(&ddv_gpu_mtx);
++	max_fence = g_last_fence;
++	lck_mtx_unlock(&ddv_gpu_mtx);
++	if (fence > max_fence) {
++		return EINVAL;
++	}
++	ns = ddv_timespec_to_ns(tv_sec, tv_nsec, &err);
++	if (err != 0) {
++		return err;
++	}
++	ddv_fence_refresh();
++	if (__atomic_load_n(&g_completed_fence, __ATOMIC_ACQUIRE) >= fence) {
++		return 0;
++	}
++	if (ns == 0ull) {
++		return ETIMEDOUT;
++	}
++	start = mach_absolute_time();
++	nanoseconds_to_absolutetime(ns, &limit);
++
++	for (;;) {
++		uint64_t rem_ns = 5000000ull; /* 5 ms ceiling guards lost wakeup */
++		uint64_t elapsed_ns = 0ull;
++		wait_result_t wr;
++
++		now = mach_absolute_time();
++		if (now - start >= limit) {
++			break;
++		}
++		absolutetime_to_nanoseconds(now - start, &elapsed_ns);
++		if (elapsed_ns < ns && (ns - elapsed_ns) < rem_ns) {
++			rem_ns = ns - elapsed_ns;
++		}
++		nanoseconds_to_absolutetime(rem_ns, &step_dl);
++		(void)assert_wait_deadline(&g_fence_chan, THREAD_ABORTSAFE, now + step_dl);
++		ddv_fence_refresh();
++		if (__atomic_load_n(&g_completed_fence, __ATOMIC_ACQUIRE) >= fence) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++			return 0;
++		}
++		wr = thread_block(THREAD_CONTINUE_NULL);
++		if (wr == THREAD_INTERRUPTED) {
++			return EINTR;
++		}
++		ddv_fence_refresh();
++		if (__atomic_load_n(&g_completed_fence, __ATOMIC_ACQUIRE) >= fence) {
++			return 0;
++		}
++	}
++
++	g_faults++;
++	printf("DDV GPU CORE: fence timeout want=%u done=%u rptr=%u wptr=%u "
++	    "st=%#x hwfault=%#x prot=%#x sGFSR=%#x cb0_FSR=%#x\n",
++	    fence, g_completed_fence, ddv_reg_rd(A5XX_CP_RB_RPTR), g_wptr,
++	    ddv_reg_rd(A5XX_RBBM_STATUS), ddv_reg_rd(A5XX_CP_HW_FAULT),
++	    ddv_reg_rd(A5XX_CP_PROTECT_STATUS),
++	    ddv_rd(g_smmu, SMMU_sGFSR), ddv_rd(g_cb0, SMMU_CB_FSR));
++	return ETIMEDOUT;
++}
++
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/ddv_gpu_cdev.c b/bsd/dev/ddv_gpu_cdev.c
+new file mode 100644
+index 0000000..45f8fc9
+--- /dev/null
++++ b/bsd/dev/ddv_gpu_cdev.c
+@@ -0,0 +1,417 @@
++/*
++ * /dev/dri/renderD128 char device exposing exact DRM/MSM UAPI ioctls
++ * plus pread/pwrite BO access keyed by (handle << 32) | byte_offset.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/ioccom.h>
++#include <sys/uio.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <miscfs/devfs/devfs.h>
++#include <dev/ddv_gpu_core.h>
++
++#ifdef ARM64_BOARD_CONFIG_SWEET
++
++#define DRM_COMMAND_BASE                0x40
++#define DRM_MSM_GET_PARAM               0x00
++#define DRM_MSM_GEM_NEW                 0x02
++#define DRM_MSM_GEM_INFO                0x03
++#define DRM_MSM_GEM_CPU_PREP            0x04
++#define DRM_MSM_GEM_CPU_FINI            0x05
++#define DRM_MSM_GEM_SUBMIT              0x06
++#define DRM_MSM_WAIT_FENCE              0x07
++#define DRM_MSM_SUBMITQUEUE_NEW         0x0A
++#define DRM_MSM_SUBMITQUEUE_CLOSE       0x0B
++
++#define MSM_PARAM_GPU_ID                0x01
++#define MSM_PARAM_GMEM_SIZE             0x02
++#define MSM_PARAM_CHIP_ID               0x03
++#define MSM_PARAM_MAX_FREQ              0x04
++#define MSM_PARAM_TIMESTAMP             0x05
++#define MSM_PARAM_GMEM_BASE             0x06
++#define MSM_PARAM_PRIORITIES            0x07
++#define MSM_PARAM_PP_PGTABLE            0x08
++#define MSM_PARAM_FAULTS                0x09
++#define MSM_PARAM_VA_START              0x0e
++#define MSM_PARAM_VA_SIZE               0x0f
++#define MSM_PARAM_HIGHEST_BANK_BIT      0x10
++
++#define MSM_INFO_GET_OFFSET             0x00
++#define MSM_INFO_GET_IOVA               0x01
++#define MSM_INFO_GET_FLAGS              0x05
++
++struct drm_gem_close {
++	uint32_t handle;
++	uint32_t pad;
++};
++
++struct drm_msm_timespec {
++	int64_t tv_sec;
++	int64_t tv_nsec;
++};
++
++struct drm_msm_param {
++	uint32_t pipe;
++	uint32_t param;
++	uint64_t value;
++	uint32_t len;
++	uint32_t pad;
++};
++
++struct drm_msm_gem_new {
++	uint64_t size;
++	uint32_t flags;
++	uint32_t handle;
++};
++
++struct drm_msm_gem_info {
++	uint32_t handle;
++	uint32_t info;
++	uint64_t value;
++	uint32_t len;
++	uint32_t pad;
++};
++
++struct drm_msm_gem_cpu_prep {
++	uint32_t handle;
++	uint32_t op;
++	struct drm_msm_timespec timeout;
++};
++
++struct drm_msm_gem_cpu_fini {
++	uint32_t handle;
++};
++
++struct drm_msm_gem_submit_cmd {
++	uint32_t type;
++	uint32_t submit_idx;
++	uint32_t submit_offset;
++	uint32_t size;
++	uint32_t pad;
++	uint32_t nr_relocs;
++	union {
++		uint64_t relocs;
++		uint64_t iova;
++	};
++};
++
++struct drm_msm_gem_submit_bo {
++	uint32_t flags;
++	uint32_t handle;
++	uint64_t presumed;
++};
++
++struct drm_msm_gem_submit {
++	uint32_t flags;
++	uint32_t fence;
++	uint32_t nr_bos;
++	uint32_t nr_cmds;
++	uint64_t bos;
++	uint64_t cmds;
++	int32_t fence_fd;
++	uint32_t queueid;
++	uint64_t in_syncobjs;
++	uint64_t out_syncobjs;
++	uint32_t nr_in_syncobjs;
++	uint32_t nr_out_syncobjs;
++	uint32_t syncobj_stride;
++	uint32_t pad;
++};
++
++struct drm_msm_wait_fence {
++	uint32_t fence;
++	uint32_t flags;
++	struct drm_msm_timespec timeout;
++	uint32_t queueid;
++};
++
++struct drm_msm_submitqueue {
++	uint32_t flags;
++	uint32_t prio;
++	uint32_t id;
++};
++
++_Static_assert(sizeof(struct drm_gem_close) == 8, "drm_gem_close size");
++_Static_assert(sizeof(struct drm_msm_param) == 24, "drm_msm_param size");
++_Static_assert(sizeof(struct drm_msm_gem_new) == 16, "drm_msm_gem_new size");
++_Static_assert(sizeof(struct drm_msm_gem_info) == 24, "drm_msm_gem_info size");
++_Static_assert(sizeof(struct drm_msm_gem_cpu_prep) == 24, "drm_msm_gem_cpu_prep size");
++_Static_assert(sizeof(struct drm_msm_gem_cpu_fini) == 4, "drm_msm_gem_cpu_fini size");
++_Static_assert(sizeof(struct drm_msm_gem_submit_cmd) == 32, "submit_cmd size");
++_Static_assert(sizeof(struct drm_msm_gem_submit_bo) == 16, "submit_bo size");
++_Static_assert(sizeof(struct drm_msm_gem_submit) == 72, "gem_submit size");
++_Static_assert(sizeof(struct drm_msm_wait_fence) == 32, "wait_fence size");
++_Static_assert(sizeof(struct drm_msm_submitqueue) == 12, "submitqueue size");
++
++#define DRM_IOCTL_GEM_CLOSE              _IOW('d', 0x09, struct drm_gem_close)
++#define DRM_IOCTL_MSM_GET_PARAM          _IOWR('d', DRM_COMMAND_BASE + DRM_MSM_GET_PARAM, struct drm_msm_param)
++#define DRM_IOCTL_MSM_GEM_NEW            _IOWR('d', DRM_COMMAND_BASE + DRM_MSM_GEM_NEW, struct drm_msm_gem_new)
++#define DRM_IOCTL_MSM_GEM_INFO           _IOWR('d', DRM_COMMAND_BASE + DRM_MSM_GEM_INFO, struct drm_msm_gem_info)
++#define DRM_IOCTL_MSM_GEM_CPU_PREP       _IOW('d', DRM_COMMAND_BASE + DRM_MSM_GEM_CPU_PREP, struct drm_msm_gem_cpu_prep)
++#define DRM_IOCTL_MSM_GEM_CPU_FINI       _IOW('d', DRM_COMMAND_BASE + DRM_MSM_GEM_CPU_FINI, struct drm_msm_gem_cpu_fini)
++#define DRM_IOCTL_MSM_GEM_SUBMIT         _IOWR('d', DRM_COMMAND_BASE + DRM_MSM_GEM_SUBMIT, struct drm_msm_gem_submit)
++#define DRM_IOCTL_MSM_WAIT_FENCE         _IOW('d', DRM_COMMAND_BASE + DRM_MSM_WAIT_FENCE, struct drm_msm_wait_fence)
++#define DRM_IOCTL_MSM_SUBMITQUEUE_NEW    _IOWR('d', DRM_COMMAND_BASE + DRM_MSM_SUBMITQUEUE_NEW, struct drm_msm_submitqueue)
++#define DRM_IOCTL_MSM_SUBMITQUEUE_CLOSE  _IOW('d', DRM_COMMAND_BASE + DRM_MSM_SUBMITQUEUE_CLOSE, uint32_t)
++
++extern void *kalloc_data(vm_size_t size, int flags);
++extern void kfree_data(void *ptr, vm_size_t size);
++#ifndef Z_WAITOK
++#define Z_WAITOK 0x0000
++#endif
++
++static int g_cdev_major = -1;
++static int g_cdev_registered;
++static uint64_t g_cdev_owner;
++static uint64_t g_owner_seq = 1ull;
++
++static int
++ddv_gpu_cdev_open(dev_t dev __unused, int flags __unused, int devtype __unused,
++    proc_t p __unused)
++{
++	if (!ddv_gpu_core_ready()) {
++		return ENODEV;
++	}
++	if (g_cdev_owner != 0ull) {
++		return EBUSY;
++	}
++	g_cdev_owner = g_owner_seq++;
++	if (g_owner_seq == 0ull) {
++		g_owner_seq = 1ull;
++	}
++	return 0;
++}
++
++static int
++ddv_gpu_cdev_close(dev_t dev __unused, int flags __unused, int devtype __unused,
++    proc_t p __unused)
++{
++	if (g_cdev_owner != 0ull) {
++		ddv_gpu_owner_cleanup(g_cdev_owner);
++		g_cdev_owner = 0ull;
++	}
++	return 0;
++}
++
++static int
++ddv_gpu_cdev_rw(struct uio *uio, int is_write)
++{
++	uint64_t uoff = (uint64_t)uio_offset(uio);
++	uint32_t handle = (uint32_t)(uoff >> 32);
++	uint64_t bo_off = uoff & 0xffffffffull;
++	user_ssize_t resid = uio_resid(uio);
++	uint8_t kbuf[1024];
++	int err = 0;
++
++	if (g_cdev_owner == 0ull) {
++		return EBADF;
++	}
++	if (resid < 0) {
++		return EINVAL;
++	}
++	while (resid > 0) {
++		size_t chunk = (size_t)resid > sizeof(kbuf) ? sizeof(kbuf) : (size_t)resid;
++		if (is_write) {
++			err = uiomove((caddr_t)kbuf, (int)chunk, uio);
++			if (err != 0) {
++				break;
++			}
++			err = ddv_gpu_bo_rw(g_cdev_owner, handle, bo_off, kbuf, chunk, 1);
++			if (err != 0) {
++				break;
++			}
++		} else {
++			err = ddv_gpu_bo_rw(g_cdev_owner, handle, bo_off, kbuf, chunk, 0);
++			if (err != 0) {
++				break;
++			}
++			err = uiomove((caddr_t)kbuf, (int)chunk, uio);
++			if (err != 0) {
++				break;
++			}
++		}
++		bo_off += chunk;
++		resid = uio_resid(uio);
++	}
++	return err;
++}
++
++static int
++ddv_gpu_cdev_read(dev_t dev __unused, struct uio *uio, int ioflag __unused)
++{
++	return ddv_gpu_cdev_rw(uio, 0);
++}
++
++static int
++ddv_gpu_cdev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
++{
++	return ddv_gpu_cdev_rw(uio, 1);
++}
++
++static int
++ddv_gpu_cdev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data,
++    int fflag __unused, proc_t p __unused)
++{
++	uint64_t owner = g_cdev_owner;
++
++	if (owner == 0ull) {
++		return EBADF;
++	}
++
++	switch (cmd) {
++	case DRM_IOCTL_MSM_GET_PARAM: {
++		struct drm_msm_param *a = (struct drm_msm_param *)data;
++		switch (a->param) {
++		case MSM_PARAM_GPU_ID:           a->value = DDV_GPU_ID; break;
++		case MSM_PARAM_GMEM_SIZE:        a->value = DDV_GPU_GMEM_SIZE; break;
++		case MSM_PARAM_CHIP_ID:          a->value = ddv_gpu_core_chip_id(); break;
++		case MSM_PARAM_MAX_FREQ:         a->value = 647000000ull; break;
++		case MSM_PARAM_TIMESTAMP:        a->value = ddv_gpu_core_timestamp_ns(); break;
++		case MSM_PARAM_GMEM_BASE:        a->value = DDV_GPU_GMEM_BASE; break;
++		case MSM_PARAM_PRIORITIES:       a->value = 1ull; break;
++		case MSM_PARAM_PP_PGTABLE:       a->value = 0ull; break;
++		case MSM_PARAM_FAULTS:           a->value = ddv_gpu_core_faults(); break;
++		case MSM_PARAM_VA_START:         a->value = DDV_GPU_IOVA_BASE; break;
++		case MSM_PARAM_VA_SIZE:          a->value = DDV_GPU_IOVA_SIZE; break;
++		case MSM_PARAM_HIGHEST_BANK_BIT: a->value = DDV_GPU_HIGHEST_BANK_BIT; break;
++		default: return EINVAL;
++		}
++		return 0;
++	}
++	case DRM_IOCTL_MSM_GEM_NEW: {
++		struct drm_msm_gem_new *a = (struct drm_msm_gem_new *)data;
++		return ddv_gpu_bo_alloc(owner, a->size, a->flags, &a->handle);
++	}
++	case DRM_IOCTL_MSM_GEM_INFO: {
++		struct drm_msm_gem_info *a = (struct drm_msm_gem_info *)data;
++		struct ddv_gpu_bo_info info;
++		int err = ddv_gpu_bo_get_info(owner, a->handle, &info);
++		if (err != 0) {
++			return err;
++		}
++		switch (a->info) {
++		case MSM_INFO_GET_OFFSET: a->value = info.mmap_off; break;
++		case MSM_INFO_GET_IOVA:   a->value = info.iova; break;
++		case MSM_INFO_GET_FLAGS:  a->value = info.flags; break;
++		default: return EINVAL;
++		}
++		return 0;
++	}
++	case DRM_IOCTL_MSM_GEM_CPU_PREP: {
++		struct drm_msm_gem_cpu_prep *a = (struct drm_msm_gem_cpu_prep *)data;
++		return ddv_gpu_bo_cpu_prep(owner, a->handle, a->op,
++		    a->timeout.tv_sec, a->timeout.tv_nsec);
++	}
++	case DRM_IOCTL_MSM_GEM_CPU_FINI: {
++		struct drm_msm_gem_cpu_fini *a = (struct drm_msm_gem_cpu_fini *)data;
++		return ddv_gpu_bo_cpu_fini(owner, a->handle);
++	}
++	case DRM_IOCTL_GEM_CLOSE: {
++		struct drm_gem_close *a = (struct drm_gem_close *)data;
++		return ddv_gpu_bo_close(owner, a->handle);
++	}
++	case DRM_IOCTL_MSM_SUBMITQUEUE_NEW: {
++		struct drm_msm_submitqueue *a = (struct drm_msm_submitqueue *)data;
++		return ddv_gpu_queue_new(owner, a->prio, &a->id);
++	}
++	case DRM_IOCTL_MSM_SUBMITQUEUE_CLOSE: {
++		uint32_t *id = (uint32_t *)data;
++		return ddv_gpu_queue_close(owner, *id);
++	}
++	case DRM_IOCTL_MSM_GEM_SUBMIT: {
++		struct drm_msm_gem_submit *s = (struct drm_msm_gem_submit *)data;
++		struct drm_msm_gem_submit_bo ubos[DDV_GPU_MAX_SUBMIT_BOS];
++		struct drm_msm_gem_submit_cmd ucmds[DDV_GPU_MAX_SUBMIT_CMDS];
++		struct ddv_gpu_submit_bo kbos[DDV_GPU_MAX_SUBMIT_BOS];
++		struct ddv_gpu_submit_cmd kcmds[DDV_GPU_MAX_SUBMIT_CMDS];
++		uint32_t i, fence = 0u;
++		int err;
++
++		if (s->nr_bos == 0u || s->nr_bos > DDV_GPU_MAX_SUBMIT_BOS ||
++		    s->nr_cmds == 0u || s->nr_cmds > DDV_GPU_MAX_SUBMIT_CMDS) {
++			return EINVAL;
++		}
++		err = copyin((user_addr_t)s->bos, ubos,
++		    (size_t)s->nr_bos * sizeof(ubos[0]));
++		if (err != 0) {
++			return err;
++		}
++		err = copyin((user_addr_t)s->cmds, ucmds,
++		    (size_t)s->nr_cmds * sizeof(ucmds[0]));
++		if (err != 0) {
++			return err;
++		}
++		for (i = 0u; i < s->nr_bos; i++) {
++			kbos[i].flags = ubos[i].flags;
++			kbos[i].handle = ubos[i].handle;
++			kbos[i].presumed = ubos[i].presumed;
++		}
++		for (i = 0u; i < s->nr_cmds; i++) {
++			kcmds[i].type = ucmds[i].type;
++			kcmds[i].submit_idx = ucmds[i].submit_idx;
++			kcmds[i].submit_offset = ucmds[i].submit_offset;
++			kcmds[i].size = ucmds[i].size;
++		}
++		err = ddv_gpu_submit(owner, s->queueid, kbos, s->nr_bos,
++		    kcmds, s->nr_cmds, &fence);
++		if (err != 0) {
++			return err;
++		}
++		for (i = 0u; i < s->nr_bos; i++) {
++			ubos[i].presumed = kbos[i].presumed;
++		}
++		(void)copyout(ubos, (user_addr_t)s->bos,
++		    (size_t)s->nr_bos * sizeof(ubos[0]));
++		s->fence = fence;
++		s->fence_fd = -1;
++		return 0;
++	}
++	case DRM_IOCTL_MSM_WAIT_FENCE: {
++		struct drm_msm_wait_fence *a = (struct drm_msm_wait_fence *)data;
++		return ddv_gpu_wait_fence(a->fence,
++		    a->timeout.tv_sec, a->timeout.tv_nsec);
++	}
++	default:
++		return ENOTTY;
++	}
++}
++
++static const struct cdevsw ddv_gpu_cdevsw = {
++	.d_open       = ddv_gpu_cdev_open,
++	.d_close      = ddv_gpu_cdev_close,
++	.d_read       = ddv_gpu_cdev_read,
++	.d_write      = ddv_gpu_cdev_write,
++	.d_ioctl      = ddv_gpu_cdev_ioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = 0,
++};
++
++void
++ddv_gpu_cdev_register(void)
++{
++	if (g_cdev_registered) {
++		return;
++	}
++	g_cdev_major = cdevsw_add(-1, &ddv_gpu_cdevsw);
++	if (g_cdev_major < 0) {
++		printf("DDV GPU CDEV: cdevsw_add failed\n");
++		return;
++	}
++	(void)devfs_make_node(makedev(g_cdev_major, 0), DEVFS_CHAR,
++	    UID_ROOT, GID_WHEEL, 0666, "dri/renderD128");
++	g_cdev_registered = 1;
++	printf("DDV GPU CDEV: registered /dev/dri/renderD128 (major=%d)\n",
++	    g_cdev_major);
++}
++
++#endif /* ARM64_BOARD_CONFIG_SWEET */
