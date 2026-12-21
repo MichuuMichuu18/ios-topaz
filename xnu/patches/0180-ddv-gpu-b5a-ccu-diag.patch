@@ -1,0 +1,76 @@
+diff --git a/bsd/dev/ddv_gpu_cp.c b/bsd/dev/ddv_gpu_cp.c
+index 168fce9..8c4b81b 100644
+--- a/bsd/dev/ddv_gpu_cp.c
++++ b/bsd/dev/ddv_gpu_cp.c
+@@ -182,6 +182,15 @@ void ddv_gpu_cp_run(uint32_t cp_mode, const uint8_t *pm4_fw, uint32_t pm4_len,
+ #define A5XX_RB_CNTL                        0xE140u
+ #define A5XX_RB_RENDER_CNTL                 0xE141u
+ #define A5XX_RB_CNTL_BYPASS                 (1u << 17)
++#define A5XX_RB_CCU_CNTL                    0x0CC7u
++#define A5XX_HLSQ_UPDATE_CNTL               0x0E0Au
++#define A5XX_UCHE_CACHE_INVALIDATE_MIN_LO   0x0E90u
++#define A5XX_GRAS_SC_SCREEN_SCISSOR_CNTL    0xE0A4u
++#define A5XX_CP_HW_FAULT                    0x0B1Au
++#define A5XX_CP_PROTECT_STATUS              0x0B1Cu
++#define A5XX_PC_CCU_FLUSH_COLOR_TS          0x1Du
++#define A5XX_RENDER_MODE_BYPASS             1u
++#define A5XX_CP_SET_DRAW_STATE              0x43u
+ 
+ #define A5XX_RB5_R8G8B8A8_UNORM             0x30u
+ #define A5XX_TILE5_LINEAR                   0u
+@@ -1290,9 +1299,27 @@ ddv_b5a_emit_setup(uint32_t *ib, uint32_t *len_io)
+ 	/* hbb=0 (SDM660 highest_bank_bit unverified; unused for TILE5_LINEAR) */
+ 	const uint32_t hbb = 0u;
+ 
+-	if (n + 20u > DDV_B5A_IB1_DWORDS) {
++	if (n + 40u > DDV_B5A_IB1_DWORDS) {
+ 		return 0;
+ 	}
++	/* Minimal fd5_emit_restore() preamble */
++	ib[n++] = ddv_cp_type7(CP_SET_RENDER_MODE, 5u);
++	ib[n++] = A5XX_RENDER_MODE_BYPASS;
++	ib[n++] = 0u;
++	ib[n++] = 0u;
++	ib[n++] = 0u;
++	ib[n++] = 0u;
++	ib[n++] = ddv_cp_type4(A5XX_UCHE_CACHE_INVALIDATE_MIN_LO, 5u);
++	ib[n++] = 0u;
++	ib[n++] = 0u;
++	ib[n++] = 0u;
++	ib[n++] = 0u;
++	ib[n++] = 0x00000012u;
++	ib[n++] = ddv_cp_type7(CP_WAIT_FOR_IDLE, 0u);
++	ib[n++] = ddv_cp_type4(A5XX_HLSQ_UPDATE_CNTL, 1u);
++	ib[n++] = 0x000FFFFFu;
++	ib[n++] = ddv_cp_type4(A5XX_GRAS_SC_SCREEN_SCISSOR_CNTL, 1u);
++	ib[n++] = 0u;
+ 	ib[n++] = ddv_cp_type4(A5XX_RB_RENDER_CNTL, 1u);
+ 	ib[n++] = 0x00000008u;
+ 	ib[n++] = ddv_cp_type4(A5XX_RB_2D_BLIT_CNTL, 1u);
+@@ -1418,6 +1445,11 @@ ddv_b5a_submit_ib(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t cb0,
+ 	rb[wptr++] = (uint32_t)(ib_pa & 0xffffffffull);
+ 	rb[wptr++] = (uint32_t)(ib_pa >> 32);
+ 	rb[wptr++] = ib_len;
++	rb[wptr++] = ddv_cp_type7(CP_EVENT_WRITE, 4u);
++	rb[wptr++] = A5XX_PC_CCU_FLUSH_COLOR_TS;
++	rb[wptr++] = (uint32_t)(fence_pa & 0xffffffffull);
++	rb[wptr++] = (uint32_t)(fence_pa >> 32);
++	rb[wptr++] = 0u;
+ 	rb[wptr++] = ddv_cp_type7(CP_WAIT_MEM_WRITES, 0u);
+ 	rb[wptr++] = ddv_cp_type7(CP_EVENT_WRITE, 4u);
+ 	rb[wptr++] = A5XX_CACHE_FLUSH_TS; /* no IRQ bit; fence poll only */
+@@ -1450,6 +1482,14 @@ ddv_b5a_submit_ib(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t cb0,
+ 	printf("DDV GPU B5a [%s]: rptr=%u mem=%u wptr=%u ib_len=%u fence=%#x sGFSR=%#x cb0_FSR=%#x st=%#x int0=%#x ms=%u\n",
+ 	    tag, rptr, mem, wptr, ib_len, fence, sg, fsr, st,
+ 	    ddv_gpu_reg_rd(gpu, A5XX_RBBM_INT_0_STATUS), i);
++	printf("DDV GPU B5a [%s] regs: hw_fault=%#x prot_st=%#x ccu=%#x rb_blit=%#x rb_dst_lo=%#x rb_dst_sz=%#x\n",
++	    tag,
++	    ddv_gpu_reg_rd(gpu, A5XX_CP_HW_FAULT),
++	    ddv_gpu_reg_rd(gpu, A5XX_CP_PROTECT_STATUS),
++	    ddv_gpu_reg_rd(gpu, A5XX_RB_CCU_CNTL),
++	    ddv_gpu_reg_rd(gpu, A5XX_RB_2D_BLIT_CNTL),
++	    ddv_gpu_reg_rd(gpu, A5XX_RB_2D_DST_INFO + 1u),
++	    ddv_gpu_reg_rd(gpu, A5XX_RB_2D_DST_INFO + 3u));
+ 	if (rptr == wptr && fence == fence_val && sg == 0u && (fsr & ~0x600u) == 0u) {
+ 		return 1;
+ 	}
