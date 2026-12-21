@@ -140,7 +140,7 @@ def adt_dram(adt_blob):
             struct.unpack('<Q', chosen.prop('dram-size'))[0])
 
 
-def build(kernel_path, adt_path, cmdline, ramdisk_path=None, touch_fw_path=None):
+def build(kernel_path, adt_path, cmdline, ramdisk_path=None, touch_fw_path=None, gpu_fw_dir=None):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
@@ -181,6 +181,51 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, touch_fw_path=None)
         cmdline += extra
         touch_fw = (hex(fw_pa), fw_len)
 
+    gpu_fw = None
+    if gpu_fw_dir:
+        names = ('a512_zap.mdt', 'a512_zap.b02', 'a530_pm4.fw', 'a530_pfp.fw')
+        blobs = [open(os.path.join(gpu_fw_dir, n), 'rb').read() for n in names]
+        blob = bytearray(80)
+        offs_lens = []
+        for data in blobs:
+            blob += b'\0' * (-len(blob) & 0xf)
+            offs_lens.append((len(blob), len(data)))
+            blob += data
+        gfw_map_sz = (len(blob) + PAGE - 1) & ~(PAGE - 1)
+        gfw_va = kernel_end
+        kernel_end = gfw_va + gfw_map_sz
+        gfw_pa = gfw_va - virt_base + PHYS_BASE
+
+        meta_sz = PAGE
+        assert len(blobs[0]) <= meta_sz, 'a512_zap.mdt exceeds meta carveout'
+        meta_va = kernel_end
+        kernel_end = meta_va + meta_sz
+        meta_pa = meta_va - virt_base + PHYS_BASE
+
+        zap_align = 0x200000
+        zap_sz = 0x200000
+        cur_pa = kernel_end - virt_base + PHYS_BASE
+        zap_pa = (cur_pa + zap_align - 1) & ~(zap_align - 1)
+        zap_va = zap_pa - PHYS_BASE + virt_base
+        kernel_end = zap_va + zap_sz
+
+        struct.pack_into(
+            '<8sII8I4Q', blob, 0,
+            b'DDVGFW1\0', 1, len(blob),
+            offs_lens[0][0], offs_lens[0][1],
+            offs_lens[1][0], offs_lens[1][1],
+            offs_lens[2][0], offs_lens[2][1],
+            offs_lens[3][0], offs_lens[3][1],
+            meta_pa, meta_sz, zap_pa, zap_sz,
+        )
+        pieces.append((gfw_va, gfw_map_sz, bytes(blob)))
+        pieces.append((meta_va, meta_sz, b''))
+        pieces.append((zap_va, zap_sz, b''))
+        extra = f' ddvgpufw={gfw_pa:#x}'
+        assert len(cmdline.encode()) + len(extra.encode()) < BOOT_LINE_LENGTH, 'cmdline too long'
+        cmdline += extra
+        gpu_fw = dict(pa=hex(gfw_pa), len=len(blob), meta_pa=hex(meta_pa), zap_pa=hex(zap_pa), zap_sz=hex(zap_sz))
+
     hdr_size = SEG_TABLE + 32 * len(pieces)
     out = bytearray(hdr_size)
     seg_table = []
@@ -201,7 +246,7 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, touch_fw_path=None)
     for i, t in enumerate(seg_table):
         struct.pack_into('<4Q', out, SEG_TABLE + 32 * i, *t)
     info = dict(cputype=hex(m['cputype']), cpusub=m['cpusub'], fixups=nfix, virt_base=hex(virt_base),
-                entry=hex(m['entry']), kernel_end=hex(kernel_end), ramdisk=ramdisk, touch_fw=touch_fw, size=len(out),
+                entry=hex(m['entry']), kernel_end=hex(kernel_end), ramdisk=ramdisk, touch_fw=touch_fw, gpu_fw=gpu_fw, size=len(out),
                 segs=[(s['name'], hex(s['vmaddr']), hex(s['vmsize'])) for s in segs])
     return bytes(out), info
 
@@ -212,8 +257,9 @@ if __name__ == '__main__':
     ap.add_argument('--cmdline', default='debug=0xc serial=3 cpus=1 keepsyms=1')
     ap.add_argument('--ramdisk', help='root image for md0 (boot with rd=md0)')
     ap.add_argument('--touch-fw', help='FT8719 PRAM firmware blob')
+    ap.add_argument('--gpu-fw-dir', help='directory with a512_zap.{mdt,b02} and a530_{pm4,pfp}.fw')
     a = ap.parse_args()
-    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.touch_fw)
+    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.touch_fw, a.gpu_fw_dir)
     open(a.out, 'wb').write(blob)
     for k, v in info.items():
         if k != 'segs':

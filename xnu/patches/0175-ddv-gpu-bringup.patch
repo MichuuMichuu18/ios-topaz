@@ -1,0 +1,1996 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 9e32029..6e66c07 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -113,6 +113,9 @@ bsd/dev/sweet_cpufreq.c			standard
+ bsd/dev/sweet_emmc.c			standard
+ bsd/dev/sweet_ddv_touch.c			standard
+ bsd/dev/sweet_ddv_keys.c			standard
++bsd/dev/ddv_gpu_probe.c			standard
++bsd/dev/ddv_gpu_zap.c			standard
++bsd/dev/ddv_gpu_cp.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+diff --git a/bsd/dev/ddv_gpu_cp.c b/bsd/dev/ddv_gpu_cp.c
+new file mode 100644
+index 0000000..be8eef5
+--- /dev/null
++++ b/bsd/dev/ddv_gpu_cp.c
+@@ -0,0 +1,816 @@
++/*
++ * Milestone B2b: Adreno 509/512 CP/ringbuffer bring-up & PM4 smoke test.
++ * Invoked by ddv_gpu_zap_run() after a512_zap AUTH_AND_RESET when ddvgpu >= 11.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern pmap_t kernel_pmap;
++
++void ddv_gpu_cp_run(uint32_t cp_mode, const uint8_t *pm4_fw, uint32_t pm4_len,
++    const uint8_t *pfp_fw, uint32_t pfp_len, int zap_ok);
++
++#define DDV_GPU_PA                          0x05000000u
++#define DDV_GPU_SIZE                        0x00040000u
++#define DDV_SMMU_PA                         0x05040000u
++#define DDV_SMMU_SIZE                       0x00010000u
++#define DDV_SMMU_CB0_OFF                    0x00008000u
++
++/* SMMU v2 PTE helpers: AttrIndx 0=NC(0x44), 1=WBWA(0xff), 2=Device-nGnRE(0x04) */
++#define DDV_PTE_TABLE(p)                    (((uint64_t)(p) & ~0xfffull) | 0x3ull)
++#define DDV_PTE_BLOCK_2M(p, ai) \
++	(((uint64_t)(p) & ~0x1fffffull) | ((uint64_t)(ai) << 2) | \
++	 (2ull << 8) | (1ull << 10) | (1ull << 53) | (1ull << 54) | 0x1ull)
++
++/* A5xx DWORD register indices (from a5xx_reg.h) */
++#define A5XX_RBBM_ALWAYS_COUNT              0x000u
++#define A5XX_RBBM_INTERFACE_HANG_INT_CNTL   0x02Fu
++#define A5XX_RBBM_INT_CLEAR_CMD             0x037u
++#define A5XX_RBBM_CLOCK_CNTL                0x067u
++#define A5XX_RBBM_AHB_CNTL0                 0x093u
++#define A5XX_RBBM_AHB_CNTL1                 0x094u
++#define A5XX_RBBM_AHB_CNTL2                 0x095u
++#define A5XX_RBBM_PERFCTR_CNTL              0x464u
++#define A5XX_RBBM_PERFCTR_RBBM_SEL_0        0x46Bu
++#define A5XX_RBBM_PERFCTR_GPU_BUSY_MASKED   0x46Fu
++#define A5XX_RBBM_INT_0_STATUS              0x4E1u
++#define A5XX_RBBM_STATUS                    0x4F5u
++#define A5XX_RBBM_STATUS3                   0x530u
++#define A5XX_RBBM_ISDB_CNT                  0x533u
++
++#define A5XX_CP_RB_BASE                     0x800u
++#define A5XX_CP_RB_BASE_HI                  0x801u
++#define A5XX_CP_RB_CNTL                     0x802u
++#define A5XX_CP_RB_RPTR_ADDR_LO             0x804u
++#define A5XX_CP_RB_RPTR_ADDR_HI             0x805u
++#define A5XX_CP_RB_RPTR                     0x806u
++#define A5XX_CP_RB_WPTR                     0x807u
++#define A5XX_CP_ROQ_THRESHOLDS_1            0x81Fu
++#define A5XX_CP_ROQ_THRESHOLDS_2            0x820u
++#define A5XX_CP_MEQ_THRESHOLDS              0x825u
++#define A5XX_CP_MERCIU_SIZE                 0x826u
++#define A5XX_CP_ME_CNTL                     0x832u
++#define A5XX_CP_CHICKEN_DBG                 0x833u
++#define A5XX_CP_PFP_INSTR_BASE_LO           0x835u
++#define A5XX_CP_PFP_INSTR_BASE_HI           0x836u
++#define A5XX_CP_PM4_INSTR_BASE_LO           0x838u
++#define A5XX_CP_PM4_INSTR_BASE_HI           0x839u
++#define A5XX_CP_ADDR_MODE_CNTL              0x860u
++#define A5XX_CP_PROTECT_REG_0               0x880u
++#define A5XX_CP_PROTECT_CNTL                0x8A0u
++#define A5XX_CP_HW_FAULT                    0xB1Au
++
++#define A5XX_VSC_ADDR_MODE_CNTL             0xBC1u
++#define A5XX_GRAS_ADDR_MODE_CNTL            0xC81u
++#define A5XX_RB_DBG_ECO_CNT                 0xCC4u
++#define A5XX_RB_ADDR_MODE_CNTL              0xCC5u
++#define A5XX_RB_MODE_CNTL                   0xCC6u
++#define A5XX_PC_DBG_ECO_CNTL                0xD00u
++#define A5XX_PC_ADDR_MODE_CNTL              0xD01u
++#define A5XX_HLSQ_DBG_ECO_CNTL              0xE04u
++#define A5XX_HLSQ_ADDR_MODE_CNTL            0xE05u
++#define A5XX_VFD_ADDR_MODE_CNTL             0xE41u
++#define A5XX_VPC_DBG_ECO_CNTL               0xE60u
++#define A5XX_VPC_ADDR_MODE_CNTL             0xE61u
++#define A5XX_UCHE_ADDR_MODE_CNTL            0xE80u
++#define A5XX_UCHE_MODE_CNTL                 0xE81u
++#define A5XX_UCHE_WRITE_THRU_BASE_LO        0xE87u
++#define A5XX_UCHE_WRITE_THRU_BASE_HI        0xE88u
++#define A5XX_UCHE_TRAP_BASE_LO              0xE89u
++#define A5XX_UCHE_TRAP_BASE_HI              0xE8Au
++#define A5XX_UCHE_GMEM_RANGE_MIN_LO         0xE8Bu
++#define A5XX_UCHE_GMEM_RANGE_MIN_HI         0xE8Cu
++#define A5XX_UCHE_GMEM_RANGE_MAX_LO         0xE8Du
++#define A5XX_UCHE_GMEM_RANGE_MAX_HI         0xE8Eu
++#define A5XX_UCHE_DBG_ECO_CNTL_2            0xE8Fu
++#define A5XX_UCHE_CACHE_WAYS                0xE96u
++#define A5XX_SP_ADDR_MODE_CNTL              0xEC1u
++#define A5XX_TPL1_ADDR_MODE_CNTL            0xF01u
++#define A5XX_TPL1_MODE_CNTL                 0xF02u
++
++#define A5XX_VBIF_GATE_OFF_WRREQ_EN         0x302Au
++#define A5XX_VBIF_ROUND_ROBIN_QOS_ARB       0x3049u
++#define A5XX_RBBM_SECVID_TRUST_CNTL         0xF400u
++#define A5XX_RBBM_SECVID_TSB_ADDR_MODE_CNTL 0xF810u
++
++/* A512/A509 constants */
++#define DDV_A512_GMEM_BASE                  0x00100000u
++#define DDV_A512_GMEM_SIZE                  0x00044000u /* SZ_256K + SZ_16K */
++#define DDV_A512_HIGHEST_BANK_BIT           14u         /* sdm660-gpu.dtsi */
++#define DDV_A512_BUSY_MASK                  0xfffffffeu
++
++/* KGSL_RB_SIZE=32K (8192 dwords): (1<<27) | (ilog2(4)<<8) | ilog2(4096) */
++#define DDV_RB_SIZE                         0x8000u
++#define DDV_RB_DWORDS                       (DDV_RB_SIZE >> 2)
++#define DDV_CP_RB_CNTL_DEFAULT              0x0800020Cu
++
++/* PM4 Type 7 opcodes */
++#define CP_TYPE7_PKT                        (7u << 28)
++#define CP_WAIT_FOR_IDLE                    0x26u
++#define CP_MEM_WRITE                        0x3Du
++#define CP_ME_INIT                          0x48u
++#define CP_SET_SECURE_MODE                  0x66u
++
++/* CP_ME_INIT mask: MAX_CTX | ERR_DET | HDR_DUMP | DEF_RESET | UCODE_WA */
++#define CP_INIT_MASK                        0x0000002Fu
++
++#define DDV_SCRATCH_RPTR_OFF                0x000u
++#define DDV_SCRATCH_MAGIC_OFF               0x100u
++#define DDV_MAGIC_BEFORE                    0x11223344u
++#define DDV_MAGIC_AFTER                     0xA512B2B0u
++#define DDV_RPTR_SENTINEL                   0xDEAD0000u
++
++/* DMA arena: 160 KB gives room to align RB base to 32 KB by PA */
++#define DDV_CP_DMA_SZ                       (160u * 1024u)
++#define DDV_FW_SLOT_SZ                      0x8000u
++
++struct ddv_regpair {
++	uint32_t reg;
++	uint32_t val;
++};
++
++struct ddv_prot_entry {
++	uint32_t idx;
++	uint32_t base;
++	uint32_t count;
++};
++
++/* Exact a512_hwcg_regs[] from adreno-gpulist.h (enabled with ddvcphwcg=1) */
++static const struct ddv_regpair ddv_a512_hwcg[] = {
++	{ 0x068u, 0x02222222u }, { 0x069u, 0x02222222u },
++	{ 0x06Cu, 0x02222220u }, { 0x06Du, 0x02222220u },
++	{ 0x070u, 0x0000F3CFu }, { 0x071u, 0x0000F3CFu },
++	{ 0x074u, 0x00000080u }, { 0x075u, 0x00000080u },
++	{ 0x04Au, 0x22222222u }, { 0x04Bu, 0x22222222u },
++	{ 0x04Eu, 0x22222222u }, { 0x04Fu, 0x22222222u },
++	{ 0x052u, 0x00002222u }, { 0x053u, 0x00002222u },
++	{ 0x0B0u, 0x77777777u }, { 0x0B1u, 0x77777777u },
++	{ 0x0B4u, 0x77777777u }, { 0x0B5u, 0x77777777u },
++	{ 0x0B8u, 0x00007777u }, { 0x0B9u, 0x00007777u },
++	{ 0x0A4u, 0x11111111u }, { 0x0A5u, 0x11111111u },
++	{ 0x0A8u, 0x11111111u }, { 0x0A9u, 0x11111111u },
++	{ 0x0ACu, 0x00001111u }, { 0x0ADu, 0x00001111u },
++	{ 0x05Au, 0x22222222u }, { 0x05Bu, 0x22222222u },
++	{ 0x05Cu, 0x22222222u }, { 0x05Du, 0x00222222u },
++	{ 0x05Eu, 0x00444444u }, { 0x05Fu, 0x00000002u },
++	{ 0x078u, 0x22222222u }, { 0x079u, 0x22222222u },
++	{ 0x07Cu, 0x00222222u }, { 0x07Du, 0x00222222u },
++	{ 0x082u, 0x00022220u }, { 0x083u, 0x00022220u },
++	{ 0x08Au, 0x05522222u }, { 0x08Bu, 0x00505555u },
++	{ 0x086u, 0x04040404u }, { 0x087u, 0x04040404u },
++	{ 0x080u, 0x07444044u }, { 0x08Cu, 0x00000002u },
++	{ 0x08Du, 0x00000002u }, { 0x081u, 0x00010011u },
++	{ 0x063u, 0x04222222u }, { 0x060u, 0x02222222u },
++	{ 0x091u, 0x00002222u }, { 0x064u, 0x00000000u },
++	{ 0x062u, 0x04104004u }, { 0x090u, 0x00000000u },
++	{ 0x066u, 0x00000000u }, { 0x065u, 0x00004000u },
++	{ 0x061u, 0x00000200u }, { 0x092u, 0x00002222u },
++};
++
++/*
++ * a5xx_protected_blocks[] from adreno_a5xx.c.
++ * Entry #6 (SECVID_TSB_TRUSTED_BASE_LO) is omitted because its offset was not
++ * read from a5xx_reg.h; entry #17 is the non-A530/A540 SMMU aperture block.
++ */
++static const struct ddv_prot_entry ddv_a5xx_prot[] = {
++	{  0u, 0x00004u,  2u },
++	{  1u, 0x00008u,  3u },
++	{  2u, 0x00010u,  4u },
++	{  3u, 0x00020u,  5u },
++	{  4u, 0x00040u,  6u },
++	{  5u, 0x00080u,  6u },
++	{  7u, 0x0F400u,  1u },
++	{  8u, 0x00800u,  6u },
++	{  9u, 0x00840u,  3u },
++	{ 10u, 0x00880u,  5u },
++	{ 11u, 0x00AA0u,  0u },
++	{ 12u, 0x00CC0u,  0u },
++	{ 13u, 0x00CF0u,  1u },
++	{ 14u, 0x00E68u,  3u },
++	{ 15u, 0x00E70u,  4u },
++	{ 16u, 0x00E80u,  4u },
++	{ 17u, 0x10000u, 14u },
++};
++
++static uint64_t ddv_cp_l1[512] __attribute__((aligned(4096)));
++static uint64_t ddv_cp_l2[3][512] __attribute__((aligned(4096)));
++static uint8_t ddv_cp_dma[DDV_CP_DMA_SZ] __attribute__((aligned(4096)));
++
++static inline uint32_t
++ddv_cp_rd32(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++ddv_cp_wr32(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(base + off) = val;
++}
++
++static inline uint32_t
++ddv_gpu_reg_rd(vm_offset_t gpu, uint32_t reg)
++{
++	return ddv_cp_rd32(gpu, reg * 4u);
++}
++
++static inline void
++ddv_gpu_reg_wr(vm_offset_t gpu, uint32_t reg, uint32_t val)
++{
++	ddv_cp_wr32(gpu, reg * 4u, val);
++}
++
++static inline void
++ddv_cp_mb(void)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void
++ddv_cp_udelay(uint32_t us)
++{
++	uint64_t freq = 0ull, start = 0ull, now = 0ull, ticks;
++
++	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
++	if (freq == 0ull) {
++		freq = 19200000ull;
++	}
++	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(start));
++	ticks = (freq * (uint64_t)us) / 1000000ull;
++	if (ticks == 0ull) {
++		ticks = 1ull;
++	}
++	do {
++		__asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
++	} while ((now - start) < ticks);
++}
++
++static void
++ddv_cp_dcache_clean(const void *addr, uint64_t len)
++{
++	uint64_t p = (uint64_t)(uintptr_t)addr & ~63ull;
++	uint64_t end = (uint64_t)(uintptr_t)addr + len;
++
++	for (; p < end; p += 64ull) {
++		__asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
++	}
++	ddv_cp_mb();
++}
++
++static void
++ddv_cp_dcache_inval(const void *addr, uint64_t len)
++{
++	uint64_t p = (uint64_t)(uintptr_t)addr & ~63ull;
++	uint64_t end = (uint64_t)(uintptr_t)addr + len;
++
++	for (; p < end; p += 64ull) {
++		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
++	}
++	ddv_cp_mb();
++}
++
++static uint64_t
++ddv_cp_va_to_pa(vm_offset_t va)
++{
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)va);
++
++	if (pn == 0) {
++		return 0ull;
++	}
++	return ((uint64_t)pn << PAGE_SHIFT) + ((uint64_t)va & (uint64_t)PAGE_MASK);
++}
++
++static int
++ddv_cp_check_contig(vm_offset_t va, uint64_t len, uint64_t *pa_out)
++{
++	uint64_t start_pa, cur_va, end_va, expect_pa, pa;
++
++	if (len == 0ull) {
++		return 0;
++	}
++	start_pa = ddv_cp_va_to_pa(va);
++	if (start_pa == 0ull) {
++		return 0;
++	}
++	cur_va = ((uint64_t)va & ~((uint64_t)PAGE_MASK)) + (uint64_t)PAGE_SIZE;
++	end_va = (uint64_t)va + len;
++	expect_pa = (start_pa & ~((uint64_t)PAGE_MASK)) + (uint64_t)PAGE_SIZE;
++	while (cur_va < end_va) {
++		pa = ddv_cp_va_to_pa((vm_offset_t)cur_va);
++		if (pa != expect_pa) {
++			printf("DDV GPU CP: non-contig at va=%#llx got=%#llx exp=%#llx\n",
++			    (unsigned long long)cur_va, (unsigned long long)pa,
++			    (unsigned long long)expect_pa);
++			return 0;
++		}
++		cur_va += (uint64_t)PAGE_SIZE;
++		expect_pa += (uint64_t)PAGE_SIZE;
++	}
++	*pa_out = start_pa;
++	return 1;
++}
++
++static uint32_t
++ddv_cp_rd32le(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static uint32_t
++ddv_pm4_parity(uint32_t val)
++{
++	return (0x9669u >> (0xfu & (val ^ (val >> 4) ^ (val >> 8) ^
++	    (val >> 12) ^ (val >> 16) ^ (val >> 20) ^
++	    (val >> 24) ^ (val >> 28)))) & 1u;
++}
++
++static uint32_t
++ddv_cp_type7(uint32_t opcode, uint32_t cnt)
++{
++	return CP_TYPE7_PKT | (cnt & 0x3fffu) |
++	    (ddv_pm4_parity(cnt) << 15) |
++	    ((opcode & 0x7fu) << 16) |
++	    (ddv_pm4_parity(opcode) << 23);
++}
++
++static int
++ddv_cp_map_2m(uint64_t l1_used[3], uint32_t *nused, uint64_t blk_pa,
++    uint64_t attr_idx)
++{
++	uint64_t i1 = (blk_pa >> 30) & 0x1ffull;
++	uint64_t i2 = (blk_pa >> 21) & 0x1ffull;
++	uint32_t k;
++	uint64_t l2_pa;
++
++	for (k = 0u; k < *nused; k++) {
++		if (l1_used[k] == i1) {
++			break;
++		}
++	}
++	if (k == *nused) {
++		if (*nused >= 3u) {
++			printf("DDV GPU CP: L2 pool exhausted\n");
++			return 0;
++		}
++		l2_pa = ddv_cp_va_to_pa((vm_offset_t)ddv_cp_l2[k]);
++		if (l2_pa == 0ull || (l2_pa & 0xfffull) != 0ull) {
++			printf("DDV GPU CP: bad L2[%u] pa=%#llx\n",
++			    k, (unsigned long long)l2_pa);
++			return 0;
++		}
++		ddv_cp_l1[i1] = DDV_PTE_TABLE(l2_pa);
++		l1_used[k] = i1;
++		(*nused)++;
++	}
++	ddv_cp_l2[k][i2] = DDV_PTE_BLOCK_2M(blk_pa, attr_idx);
++	return 1;
++}
++
++static int
++ddv_cp_ats_check(vm_offset_t cb0, const char *name, uint64_t iova, int expect_id)
++{
++	uint64_t aligned = iova & ~0xfffull;
++	uint64_t par, far, pa;
++	uint32_t i, atsr = 0u, fsr, fsynr0;
++
++	ddv_cp_wr32(cb0, 0x58u, 0xffffffffu);
++	ddv_cp_wr32(cb0, 0x804u, (uint32_t)(aligned >> 32));
++	ddv_cp_wr32(cb0, 0x800u, (uint32_t)aligned);
++	ddv_cp_mb();
++	for (i = 0u; i < 1000u; i++) {
++		atsr = ddv_cp_rd32(cb0, 0x8f0u);
++		if ((atsr & 1u) == 0u) {
++			break;
++		}
++		ddv_cp_udelay(1u);
++	}
++	par = ((uint64_t)ddv_cp_rd32(cb0, 0x54u) << 32) | ddv_cp_rd32(cb0, 0x50u);
++	far = ((uint64_t)ddv_cp_rd32(cb0, 0x64u) << 32) | ddv_cp_rd32(cb0, 0x60u);
++	fsr = ddv_cp_rd32(cb0, 0x58u);
++	fsynr0 = ddv_cp_rd32(cb0, 0x68u);
++	pa = par & 0x0000fffffffff000ull;
++	printf("DDV GPU CP: ATS[%s] iova=%#llx -> pa=%#llx fault=%llu FSR=%#x FAR=%#llx FSYNR0=%#x\n",
++	    name, (unsigned long long)iova, (unsigned long long)pa,
++	    (unsigned long long)(par & 1ull), fsr,
++	    (unsigned long long)far, fsynr0);
++	if ((par & 1ull) != 0ull) {
++		return 0;
++	}
++	if (expect_id && pa != (aligned & 0x0000fffffffff000ull)) {
++		return 0;
++	}
++	return 1;
++}
++
++static int
++ddv_cp_smmu_setup(vm_offset_t smmu, vm_offset_t cb0, uint64_t dma_pa,
++    uint64_t rb_pa, uint64_t pm4_pa, uint64_t pfp_pa, uint64_t scratch_pa)
++{
++	uint64_t l1_pa, ttbr0, blk0, blk1, l1_used[3];
++	uint32_t i, k, nused = 0u;
++
++	for (i = 0u; i < 512u; i++) {
++		ddv_cp_l1[i] = 0ull;
++		for (k = 0u; k < 3u; k++) {
++			ddv_cp_l2[k][i] = 0ull;
++		}
++	}
++	for (k = 0u; k < 3u; k++) {
++		l1_used[k] = 0ull;
++	}
++	l1_pa = ddv_cp_va_to_pa((vm_offset_t)ddv_cp_l1);
++	if (l1_pa == 0ull || (l1_pa & 0xfffull) != 0ull) {
++		printf("DDV GPU CP: bad L1 pa=%#llx\n", (unsigned long long)l1_pa);
++		return 0;
++	}
++
++	blk0 = dma_pa & ~0x1fffffull;
++	blk1 = (dma_pa + (uint64_t)DDV_CP_DMA_SZ - 1ull) & ~0x1fffffull;
++	if (!ddv_cp_map_2m(l1_used, &nused, (uint64_t)DDV_GPU_PA, 2ull) ||
++	    !ddv_cp_map_2m(l1_used, &nused, blk0, 0ull)) {
++		return 0;
++	}
++	if (blk1 != blk0 && !ddv_cp_map_2m(l1_used, &nused, blk1, 0ull)) {
++		return 0;
++	}
++
++	ddv_cp_dcache_clean(ddv_cp_l1, sizeof(ddv_cp_l1));
++	for (k = 0u; k < nused; k++) {
++		ddv_cp_dcache_clean(ddv_cp_l2[k], sizeof(ddv_cp_l2[k]));
++	}
++
++	/* Disable SMR0 before altering CB0, then match 0182 S2CR0-before-SMR0 order */
++	ddv_cp_wr32(smmu, 0x800u, 0x0u);
++	ddv_cp_mb();
++	ddv_cp_wr32(cb0, 0x0u, 0x0u);
++	ddv_cp_wr32(cb0, 0x58u, 0xffffffffu);
++	ddv_cp_wr32(smmu, 0x1800u, 0x1u);          /* CBA2R0: VA64=1 */
++	ddv_cp_wr32(smmu, 0x1000u, 0x0001f300u);   /* CBAR0: S1_TRANS_S2_BYPASS */
++	ddv_cp_mb();
++
++	ttbr0 = (l1_pa & 0x0000ffffffffffffull) | (1ull << 48);
++	ddv_cp_wr32(cb0, 0x38u, 0x0004ff44u);      /* MAIR0: 0=NC 1=WBWA 2=Dev */
++	ddv_cp_wr32(cb0, 0x3cu, 0x0u);
++	ddv_cp_wr32(cb0, 0x10u, 0x00038011u);      /* TTBCR2: SEP_UPSTREAM | AS16 | PA36 */
++	ddv_cp_wr32(cb0, 0x30u, 0x00802519u);      /* TTBCR: EPD1 | SH0=OS | WBWA | T0SZ=25 */
++	ddv_cp_wr32(cb0, 0x34u, 0x0u);
++	ddv_cp_wr32(cb0, 0x20u, (uint32_t)(ttbr0 & 0xffffffffull));
++	ddv_cp_wr32(cb0, 0x24u, (uint32_t)(ttbr0 >> 32));
++	ddv_cp_mb();
++
++	ddv_cp_wr32(cb0, 0x618u, 0x0u);            /* S1_TLBIALL */
++	ddv_cp_wr32(cb0, 0x7f0u, 0x0u);            /* TLBSYNC */
++	ddv_cp_mb();
++	for (i = 0u; i < 1000u && (ddv_cp_rd32(cb0, 0x7f4u) & 1u) != 0u; i++) {
++		ddv_cp_udelay(1u);
++	}
++
++	ddv_cp_wr32(cb0, 0x0u, 0x21u);             /* SCTLR: M | CFRE */
++	ddv_cp_mb();
++	ddv_cp_udelay(100u);
++
++	ddv_cp_wr32(smmu, 0xc00u, 0x00000300u);    /* S2CR0: TRANS CB0 | SHCFG_NSH */
++	ddv_cp_mb();
++	ddv_cp_wr32(smmu, 0x800u, 0x80000000u);    /* SMR0: VALID | SID=0 | MASK=0 */
++	ddv_cp_mb();
++
++	printf("DDV GPU CP: SMMU l1=%#llx blk0=%#llx blk1=%#llx sGFSR=%#x\n",
++	    (unsigned long long)l1_pa, (unsigned long long)blk0,
++	    (unsigned long long)blk1, ddv_cp_rd32(smmu, 0x48u));
++
++	if (!ddv_cp_ats_check(cb0, "gpu", (uint64_t)DDV_GPU_PA, 1) ||
++	    !ddv_cp_ats_check(cb0, "rb", rb_pa, 1) ||
++	    !ddv_cp_ats_check(cb0, "pm4", pm4_pa, 1) ||
++	    !ddv_cp_ats_check(cb0, "pfp", pfp_pa, 1) ||
++	    !ddv_cp_ats_check(cb0, "scratch", scratch_pa, 1)) {
++		printf("DDV GPU CP: ATS1PR check failed, aborting\n");
++		return 0;
++	}
++	return 1;
++}
++
++static void
++ddv_cp_dump_state(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t cb0,
++    const uint8_t *scratch_va, const char *tag)
++{
++	uint64_t far;
++	uint32_t rptr_mem, magic;
++
++	ddv_cp_dcache_inval(scratch_va, 0x140ull);
++	rptr_mem = *(const volatile uint32_t *)(scratch_va + DDV_SCRATCH_RPTR_OFF);
++	magic = *(const volatile uint32_t *)(scratch_va + DDV_SCRATCH_MAGIC_OFF);
++	far = ((uint64_t)ddv_cp_rd32(cb0, 0x64u) << 32) | ddv_cp_rd32(cb0, 0x60u);
++	printf("DDV GPU CP [%s]: rptr=%u mem=%u wptr=%u st=%#x st3=%#x int0=%#x me=%#x hwf=%#x ac=%#x magic=%#x\n",
++	    tag,
++	    ddv_gpu_reg_rd(gpu, A5XX_CP_RB_RPTR),
++	    rptr_mem,
++	    ddv_gpu_reg_rd(gpu, A5XX_CP_RB_WPTR),
++	    ddv_gpu_reg_rd(gpu, A5XX_RBBM_STATUS),
++	    ddv_gpu_reg_rd(gpu, A5XX_RBBM_STATUS3),
++	    ddv_gpu_reg_rd(gpu, A5XX_RBBM_INT_0_STATUS),
++	    ddv_gpu_reg_rd(gpu, A5XX_CP_ME_CNTL),
++	    ddv_gpu_reg_rd(gpu, A5XX_CP_HW_FAULT),
++	    ddv_gpu_reg_rd(gpu, A5XX_RBBM_ALWAYS_COUNT),
++	    magic);
++	printf("DDV GPU CP [%s]: sGFSR=%#x sGFSYNR0=%#x sGFSYNR1=%#x cb0_FSR=%#x FAR=%#llx FSYNR0=%#x\n",
++	    tag,
++	    ddv_cp_rd32(smmu, 0x48u),
++	    ddv_cp_rd32(smmu, 0x50u),
++	    ddv_cp_rd32(smmu, 0x54u),
++	    ddv_cp_rd32(cb0, 0x58u),
++	    (unsigned long long)far,
++	    ddv_cp_rd32(cb0, 0x68u));
++}
++
++static void
++ddv_cp_read_trust_ro(vm_offset_t gpu, const char *tag)
++{
++	uint32_t v;
++
++	printf("DDV GPU CP [%s]: reading SECVID_TRUST_CNTL (RO)\n", tag);
++	ddv_cp_udelay(50000u);
++	v = ddv_gpu_reg_rd(gpu, A5XX_RBBM_SECVID_TRUST_CNTL);
++	printf("DDV GPU CP [%s]: SECVID_TRUST_CNTL=%#x\n", tag, v);
++}
++
++static int
++ddv_cp_wait_step(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t cb0,
++    const uint8_t *scratch_va, const char *tag, uint32_t target_wptr,
++    int check_magic, uint32_t magic_expect)
++{
++	uint32_t ms, rptr_reg = 0u, st = 0u, fsr = 0u, sgfsr = 0u, magic = 0u;
++	int ok = 0;
++
++	/* clear residual fault status (zap DMA) so we poll real progress */
++	ddv_cp_wr32(cb0, 0x58u, 0xffffffffu);
++	ddv_cp_wr32(smmu, 0x48u, 0xffffffffu);
++	ddv_cp_mb();
++
++	for (ms = 0u; ms < 500u; ms++) {
++		ddv_cp_dcache_inval(scratch_va, 0x140ull);
++		rptr_reg = ddv_gpu_reg_rd(gpu, A5XX_CP_RB_RPTR);
++		st = ddv_gpu_reg_rd(gpu, A5XX_RBBM_STATUS);
++		magic = *(const volatile uint32_t *)(scratch_va + DDV_SCRATCH_MAGIC_OFF);
++		fsr = ddv_cp_rd32(cb0, 0x58u);
++		sgfsr = ddv_cp_rd32(smmu, 0x48u);
++		if ((fsr & 0xC00001FEu) != 0u || (sgfsr & 0xC00001FEu) != 0u) {
++			break;
++		}
++		if (rptr_reg == target_wptr && (st & DDV_A512_BUSY_MASK) == 0u &&
++		    (!check_magic || magic == magic_expect)) {
++			ok = 1;
++			break;
++		}
++		ddv_cp_udelay(1000u);
++	}
++	ddv_cp_dump_state(gpu, smmu, cb0, scratch_va, tag);
++	printf("DDV GPU CP [%s]: %s after %ums\n",
++	    tag, ok ? "OK" : "FAIL/TIMEOUT", ms);
++	return ok;
++}
++
++static void
++ddv_cp_hw_init(vm_offset_t gpu, uint32_t enable_hwcg)
++{
++	uint32_t i, bank_bit, v;
++
++	if (enable_hwcg != 0u) {
++		for (i = 0u; i < (uint32_t)(sizeof(ddv_a512_hwcg) / sizeof(ddv_a512_hwcg[0])); i++) {
++			ddv_gpu_reg_wr(gpu, ddv_a512_hwcg[i].reg, ddv_a512_hwcg[i].val);
++		}
++		ddv_gpu_reg_wr(gpu, A5XX_RBBM_CLOCK_CNTL, 0xAAA8AA00u);
++		ddv_gpu_reg_wr(gpu, A5XX_RBBM_ISDB_CNT, 0x00000182u);
++	}
++
++	/* a5xx_enable_64bit() */
++	ddv_gpu_reg_wr(gpu, A5XX_CP_ADDR_MODE_CNTL, 0x1u);
++	ddv_gpu_reg_wr(gpu, A5XX_VSC_ADDR_MODE_CNTL, 0x1u);
++	ddv_gpu_reg_wr(gpu, A5XX_GRAS_ADDR_MODE_CNTL, 0x1u);
++	ddv_gpu_reg_wr(gpu, A5XX_RB_ADDR_MODE_CNTL, 0x1u);
++	ddv_gpu_reg_wr(gpu, A5XX_PC_ADDR_MODE_CNTL, 0x1u);
++	ddv_gpu_reg_wr(gpu, A5XX_HLSQ_ADDR_MODE_CNTL, 0x1u);
++	ddv_gpu_reg_wr(gpu, A5XX_VFD_ADDR_MODE_CNTL, 0x1u);
++	ddv_gpu_reg_wr(gpu, A5XX_VPC_ADDR_MODE_CNTL, 0x1u);
++	ddv_gpu_reg_wr(gpu, A5XX_UCHE_ADDR_MODE_CNTL, 0x1u);
++	ddv_gpu_reg_wr(gpu, A5XX_SP_ADDR_MODE_CNTL, 0x1u);
++	ddv_gpu_reg_wr(gpu, A5XX_TPL1_ADDR_MODE_CNTL, 0x1u);
++	ddv_gpu_reg_wr(gpu, A5XX_RBBM_SECVID_TSB_ADDR_MODE_CNTL, 0x1u);
++
++	/* a540_vbif_regs[] */
++	ddv_gpu_reg_wr(gpu, A5XX_VBIF_ROUND_ROBIN_QOS_ARB, 0x00000003u);
++	ddv_gpu_reg_wr(gpu, A5XX_VBIF_GATE_OFF_WRREQ_EN, 0x00000009u);
++
++	/* a5xx_start() */
++	ddv_gpu_reg_wr(gpu, A5XX_RBBM_PERFCTR_GPU_BUSY_MASKED, 0xFFFFFFFFu);
++	ddv_gpu_reg_wr(gpu, A5XX_RBBM_PERFCTR_RBBM_SEL_0, 6u);
++	ddv_gpu_reg_wr(gpu, A5XX_RBBM_AHB_CNTL0, 0x00000001u);
++	ddv_gpu_reg_wr(gpu, A5XX_RBBM_INTERFACE_HANG_INT_CNTL, (1u << 30) | 0x3FFFFu);
++	ddv_gpu_reg_wr(gpu, A5XX_RBBM_PERFCTR_CNTL, 0x01u);
++
++	ddv_gpu_reg_wr(gpu, A5XX_UCHE_CACHE_WAYS, 0x02u);
++	ddv_gpu_reg_wr(gpu, A5XX_UCHE_TRAP_BASE_LO, 0xFFFF0000u);
++	ddv_gpu_reg_wr(gpu, A5XX_UCHE_TRAP_BASE_HI, 0x0001FFFFu);
++	ddv_gpu_reg_wr(gpu, A5XX_UCHE_WRITE_THRU_BASE_LO, 0xFFFF0000u);
++	ddv_gpu_reg_wr(gpu, A5XX_UCHE_WRITE_THRU_BASE_HI, 0x0001FFFFu);
++	ddv_gpu_reg_wr(gpu, A5XX_UCHE_GMEM_RANGE_MIN_LO, DDV_A512_GMEM_BASE);
++	ddv_gpu_reg_wr(gpu, A5XX_UCHE_GMEM_RANGE_MIN_HI, 0x0u);
++	ddv_gpu_reg_wr(gpu, A5XX_UCHE_GMEM_RANGE_MAX_LO,
++	    DDV_A512_GMEM_BASE + DDV_A512_GMEM_SIZE - 1u);
++	ddv_gpu_reg_wr(gpu, A5XX_UCHE_GMEM_RANGE_MAX_HI, 0x0u);
++
++	/* A512 / A509 CP thresholds */
++	ddv_gpu_reg_wr(gpu, A5XX_CP_MEQ_THRESHOLDS, 0x40u);
++	ddv_gpu_reg_wr(gpu, A5XX_CP_MERCIU_SIZE, 0x400u);
++	ddv_gpu_reg_wr(gpu, A5XX_CP_ROQ_THRESHOLDS_2, 0x80000060u);
++	ddv_gpu_reg_wr(gpu, A5XX_CP_ROQ_THRESHOLDS_1, 0x40201B16u);
++	ddv_gpu_reg_wr(gpu, A5XX_PC_DBG_ECO_CNTL, (0x200u << 11) | (0x200u << 22));
++
++	/* sdm660-gpu.dtsi quirks: dp2clockgating-disable, lmloadkill-disable */
++	v = ddv_gpu_reg_rd(gpu, A5XX_RB_DBG_ECO_CNT);
++	ddv_gpu_reg_wr(gpu, A5XX_RB_DBG_ECO_CNT, v | (1u << 9));
++
++	ddv_gpu_reg_wr(gpu, A5XX_UCHE_MODE_CNTL, (1u << 29));
++	ddv_gpu_reg_wr(gpu, A5XX_CP_CHICKEN_DBG, 0x02000000u);
++	ddv_gpu_reg_wr(gpu, A5XX_RBBM_AHB_CNTL1, 0xA6FFFFFFu);
++	ddv_gpu_reg_wr(gpu, A5XX_RBBM_AHB_CNTL2, 0x0000003Fu);
++
++	bank_bit = (DDV_A512_HIGHEST_BANK_BIT - 13u) & 0x3u;
++	ddv_gpu_reg_wr(gpu, A5XX_TPL1_MODE_CNTL, bank_bit << 7);
++	ddv_gpu_reg_wr(gpu, A5XX_RB_MODE_CNTL, bank_bit << 1);
++	ddv_gpu_reg_wr(gpu, A5XX_UCHE_DBG_ECO_CNTL_2, bank_bit);
++
++	v = ddv_gpu_reg_rd(gpu, A5XX_VPC_DBG_ECO_CNTL);
++	ddv_gpu_reg_wr(gpu, A5XX_VPC_DBG_ECO_CNTL, v | (1u << 10) | (1u << 23));
++	v = ddv_gpu_reg_rd(gpu, A5XX_HLSQ_DBG_ECO_CNTL);
++	ddv_gpu_reg_wr(gpu, A5XX_HLSQ_DBG_ECO_CNTL, v & ~(1u << 18));
++
++	/* a5xx_protect_init() */
++	ddv_gpu_reg_wr(gpu, A5XX_CP_PROTECT_CNTL, 0x00000007u);
++	for (i = 0u; i < (uint32_t)(sizeof(ddv_a5xx_prot) / sizeof(ddv_a5xx_prot[0])); i++) {
++		ddv_gpu_reg_wr(gpu, A5XX_CP_PROTECT_REG_0 + ddv_a5xx_prot[i].idx,
++		    0x60000000u | (ddv_a5xx_prot[i].count << 24) |
++		    (ddv_a5xx_prot[i].base << 2));
++	}
++	ddv_gpu_reg_wr(gpu, A5XX_RBBM_INT_CLEAR_CMD, 0xFFFFFFFFu);
++	ddv_cp_mb();
++}
++
++void
++ddv_gpu_cp_run(uint32_t cp_mode, const uint8_t *pm4_fw, uint32_t pm4_len,
++    const uint8_t *pfp_fw, uint32_t pfp_len, int zap_ok)
++{
++	vm_offset_t gpu, smmu, cb0;
++	uint64_t dma_pa = 0ull, rb_off, pm4_off, pfp_off, scratch_off;
++	uint64_t rb_pa, pm4_pa, pfp_pa, scratch_pa;
++	uint32_t *rb;
++	uint8_t *pm4_dst, *pfp_dst, *scratch;
++	uint32_t i, pm4_body_len, pfp_body_len, wptr = 0u;
++	uint32_t use_smmu = 1u, use_hwcg = 0u;
++
++	(void)PE_parse_boot_argn("ddvcpsmmu", &use_smmu, sizeof(use_smmu));
++	(void)PE_parse_boot_argn("ddvcphwcg", &use_hwcg, sizeof(use_hwcg));
++
++	printf("DDV GPU CP: start mode=%u zap_ok=%d smmu=%u hwcg=%u pm4=%u pfp=%u\n",
++	    cp_mode, zap_ok, use_smmu, use_hwcg, pm4_len, pfp_len);
++
++	if (pm4_len <= 4u || pfp_len <= 4u ||
++	    (pm4_len - 4u) > DDV_FW_SLOT_SZ || (pfp_len - 4u) > DDV_FW_SLOT_SZ) {
++		printf("DDV GPU CP: bad pm4/pfp sizes\n");
++		return;
++	}
++	pm4_body_len = pm4_len - 4u;
++	pfp_body_len = pfp_len - 4u;
++
++	if (!ddv_cp_check_contig((vm_offset_t)ddv_cp_dma, DDV_CP_DMA_SZ, &dma_pa)) {
++		printf("DDV GPU CP: DMA arena not physically contiguous\n");
++		return;
++	}
++
++	rb_off = ((dma_pa + 0x7fffull) & ~0x7fffull) - dma_pa;
++	pm4_off = rb_off + (uint64_t)DDV_RB_SIZE;
++	pfp_off = pm4_off + (uint64_t)DDV_FW_SLOT_SZ;
++	scratch_off = pfp_off + (uint64_t)DDV_FW_SLOT_SZ;
++
++	rb_pa = dma_pa + rb_off;
++	pm4_pa = dma_pa + pm4_off;
++	pfp_pa = dma_pa + pfp_off;
++	scratch_pa = dma_pa + scratch_off;
++
++	rb = (uint32_t *)(ddv_cp_dma + rb_off);
++	pm4_dst = ddv_cp_dma + pm4_off;
++	pfp_dst = ddv_cp_dma + pfp_off;
++	scratch = ddv_cp_dma + scratch_off;
++
++	/* Zero ringbuffer + scratch, copy stripped firmware (skip 4-byte header) */
++	for (i = 0u; i < DDV_RB_DWORDS; i++) {
++		rb[i] = 0u;
++	}
++	for (i = 0u; i < 4096u; i++) {
++		scratch[i] = 0u;
++	}
++	for (i = 0u; i < pm4_body_len; i++) {
++		pm4_dst[i] = pm4_fw[4u + i];
++	}
++	for (i = 0u; i < pfp_body_len; i++) {
++		pfp_dst[i] = pfp_fw[4u + i];
++	}
++	*(volatile uint32_t *)(scratch + DDV_SCRATCH_RPTR_OFF) = DDV_RPTR_SENTINEL;
++	*(volatile uint32_t *)(scratch + DDV_SCRATCH_MAGIC_OFF) = DDV_MAGIC_BEFORE;
++
++	printf("DDV GPU CP: pm4_ver=%#x (%u B) pfp_ver=%#x (%u B)\n",
++	    ddv_cp_rd32le(pm4_dst), pm4_body_len,
++	    ddv_cp_rd32le(pfp_dst), pfp_body_len);
++	printf("DDV GPU CP: rb_pa=%#llx pm4_pa=%#llx pfp_pa=%#llx scratch_pa=%#llx\n",
++	    (unsigned long long)rb_pa, (unsigned long long)pm4_pa,
++	    (unsigned long long)pfp_pa, (unsigned long long)scratch_pa);
++
++	ddv_cp_dcache_clean(ddv_cp_dma, DDV_CP_DMA_SZ);
++
++	gpu = ml_io_map(DDV_GPU_PA, DDV_GPU_SIZE);
++	smmu = ml_io_map(DDV_SMMU_PA, DDV_SMMU_SIZE);
++	if (gpu == 0 || smmu == 0) {
++		printf("DDV GPU CP: ml_io_map failed\n");
++		return;
++	}
++	cb0 = smmu + DDV_SMMU_CB0_OFF;
++
++	if (use_smmu != 0u &&
++	    !ddv_cp_smmu_setup(smmu, cb0, dma_pa, rb_pa, pm4_pa, pfp_pa, scratch_pa)) {
++		return;
++	}
++
++	ddv_cp_read_trust_ro(gpu, "pre_hw_init");
++	ddv_cp_hw_init(gpu, use_hwcg);
++
++	/* a5xx_rb_start() setup before releasing PFP/ME */
++	ddv_gpu_reg_wr(gpu, A5XX_CP_RB_RPTR_ADDR_LO,
++	    (uint32_t)((scratch_pa + DDV_SCRATCH_RPTR_OFF) & 0xffffffffull));
++	ddv_gpu_reg_wr(gpu, A5XX_CP_RB_RPTR_ADDR_HI,
++	    (uint32_t)((scratch_pa + DDV_SCRATCH_RPTR_OFF) >> 32));
++	ddv_gpu_reg_wr(gpu, A5XX_CP_RB_CNTL, DDV_CP_RB_CNTL_DEFAULT);
++	ddv_gpu_reg_wr(gpu, A5XX_CP_RB_BASE, (uint32_t)(rb_pa & 0xffffffffull));
++	ddv_gpu_reg_wr(gpu, A5XX_CP_RB_BASE_HI, (uint32_t)(rb_pa >> 32));
++	ddv_gpu_reg_wr(gpu, A5XX_CP_RB_WPTR, 0u);
++	ddv_gpu_reg_wr(gpu, A5XX_CP_PM4_INSTR_BASE_LO, (uint32_t)(pm4_pa & 0xffffffffull));
++	ddv_gpu_reg_wr(gpu, A5XX_CP_PM4_INSTR_BASE_HI, (uint32_t)(pm4_pa >> 32));
++	ddv_gpu_reg_wr(gpu, A5XX_CP_PFP_INSTR_BASE_LO, (uint32_t)(pfp_pa & 0xffffffffull));
++	ddv_gpu_reg_wr(gpu, A5XX_CP_PFP_INSTR_BASE_HI, (uint32_t)(pfp_pa >> 32));
++	ddv_cp_mb();
++
++	printf("DDV GPU CP: pre-release CP_ME_CNTL=%#x rb_rptr=%u rb_wptr=%u\n",
++	    ddv_gpu_reg_rd(gpu, A5XX_CP_ME_CNTL),
++	    ddv_gpu_reg_rd(gpu, A5XX_CP_RB_RPTR),
++	    ddv_gpu_reg_rd(gpu, A5XX_CP_RB_WPTR));
++	ddv_cp_udelay(50000u);
++
++	/* Release PFP + ME */
++	ddv_gpu_reg_wr(gpu, A5XX_CP_ME_CNTL, 0x0u);
++	ddv_cp_mb();
++
++	/* Step 1: CP_ME_INIT (9 dwords) */
++	rb[wptr++] = ddv_cp_type7(CP_ME_INIT, 8u);
++	rb[wptr++] = CP_INIT_MASK;
++	rb[wptr++] = 0x00000003u; /* MAX_CONTEXT */
++	rb[wptr++] = 0x20000000u; /* ERROR_DETECTION_CONTROL */
++	rb[wptr++] = 0x00000000u; /* HEADER_DUMP addr */
++	rb[wptr++] = 0x00000000u; /* HEADER_DUMP enable/size */
++	rb[wptr++] = 0x00000000u; /* UCODE_WORKAROUND_MASK (A512/A509 default) */
++	rb[wptr++] = 0x00000000u;
++	rb[wptr++] = 0x00000000u;
++	ddv_cp_dcache_clean(rb, (uint64_t)wptr * 4ull);
++	ddv_gpu_reg_wr(gpu, A5XX_CP_RB_WPTR, wptr);
++	ddv_cp_mb();
++	if (!ddv_cp_wait_step(gpu, smmu, cb0, scratch, "me_init", wptr, 0, 0u)) {
++		return;
++	}
++
++	/* Step 2: CP_SET_SECURE_MODE 0 + CP_WAIT_FOR_IDLE (3 dwords) */
++	rb[wptr++] = ddv_cp_type7(CP_SET_SECURE_MODE, 1u);
++	rb[wptr++] = 0x00000000u;
++	rb[wptr++] = ddv_cp_type7(CP_WAIT_FOR_IDLE, 0u);
++	ddv_cp_dcache_clean(rb, (uint64_t)wptr * 4ull);
++	ddv_gpu_reg_wr(gpu, A5XX_CP_RB_WPTR, wptr);
++	ddv_cp_mb();
++	if (!ddv_cp_wait_step(gpu, smmu, cb0, scratch, "unsecure", wptr, 0, 0u)) {
++		return;
++	}
++	ddv_cp_read_trust_ro(gpu, "post_unsecure");
++
++	/* Step 3: CP_MEM_WRITE magic + CP_WAIT_FOR_IDLE (5 dwords) */
++	rb[wptr++] = ddv_cp_type7(CP_MEM_WRITE, 3u);
++	rb[wptr++] = (uint32_t)((scratch_pa + DDV_SCRATCH_MAGIC_OFF) & 0xffffffffull);
++	rb[wptr++] = (uint32_t)((scratch_pa + DDV_SCRATCH_MAGIC_OFF) >> 32);
++	rb[wptr++] = DDV_MAGIC_AFTER;
++	rb[wptr++] = ddv_cp_type7(CP_WAIT_FOR_IDLE, 0u);
++	ddv_cp_dcache_clean(rb, (uint64_t)wptr * 4ull);
++	ddv_gpu_reg_wr(gpu, A5XX_CP_RB_WPTR, wptr);
++	ddv_cp_mb();
++	if (ddv_cp_wait_step(gpu, smmu, cb0, scratch, "mem_write", wptr, 1, DDV_MAGIC_AFTER)) {
++		printf("DDV GPU CP: MILESTONE B2b PASS! magic=%#x\n", DDV_MAGIC_AFTER);
++	}
++}
+diff --git a/bsd/dev/ddv_gpu_probe.c b/bsd/dev/ddv_gpu_probe.c
+new file mode 100644
+index 0000000..6e4ce66
+--- /dev/null
++++ b/bsd/dev/ddv_gpu_probe.c
+@@ -0,0 +1,567 @@
++/*
++ * Milestone A GPU power/clock/SMMU/RBBM probe for Nokia 7.2 (SDM660).
++ * Gated by boot-arg ddvgpu:
++ *   0 / unset: do nothing
++ *   1: read-only GCC + GPUCC dump
++ *   2: + SMMU dump (only if CX PWR_ON and CFG_AHB running)
++ *   3: + A5xx RBBM dump (only if CX+GX PWR_ON and GFX3D running)
++ *   4: enable GCC GPU branches + CX GDSC, then dump SMMU
++ *   5: + gfx3d (19.2 MHz XO) + GX GDSC + rbbmtimer, then dump RBBM
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++
++#include <stdint.h>
++#include <sys/types.h>
++#include <sys/systm.h>
++#include <mach/vm_types.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++void ddv_gpu_probe_init(void);
++
++/* 16 KiB-aligned MMIO windows from twrp.dtb */
++#define DDV_GCC_52_PA       0x00150000u  /* covers gcc+0x5200c */
++#define DDV_GCC_71_PA       0x00170000u  /* covers gcc+0x71004/0x71010/0x7106c */
++#define DDV_GPUCC_ALIGN_PA  0x05064000u  /* GPUCC 0x05065000 starts at +0x1000 */
++#define DDV_GPUCC_OFF       0x1000u
++#define DDV_SMMU_PA         0x05040000u  /* kgsl_smmu 0x05040000, size 0x10000 */
++#define DDV_SMMU_SIZE       0x10000u
++#define DDV_GPU_PA          0x05000000u  /* kgsl-3d0  0x05000000, size 0x40000 */
++#define DDV_GPU_SIZE        0x40000u
++
++/* GDSC / CBCR / RCG2 masks from gdsc-regulator.c and clk-rcg2.c */
++#define GDSC_SW_COLLAPSE    (1u << 0)
++#define GDSC_PWR_ON         (1u << 31)
++#define GMEM_CLAMP_IO_MASK  (1u << 0)
++#define GMEM_RESET_MASK     (1u << 4)
++#define BCR_BLK_ARES_BIT    (1u << 0)
++#define CBCR_CLK_OFF        (1u << 31)
++#define CMD_UPDATE          (1u << 0)
++#define CMD_ROOT_EN         (1u << 1)
++#define GDSC_TIMEOUT_US     2000u
++
++static inline uint32_t
++ddv_gpu_rd32(vm_offset_t base, uint32_t off)
++{
++	return *(volatile const uint32_t *)(base + (vm_offset_t)off);
++}
++
++static inline void
++ddv_gpu_wr32(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(base + (vm_offset_t)off) = val;
++}
++
++static inline void
++ddv_gpu_mb(void)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void
++ddv_gpu_udelay(uint32_t us)
++{
++	uint64_t freq = 0, start = 0, now = 0, ticks;
++
++	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
++	if (freq == 0) {
++		freq = 19200000ull;
++	}
++	ticks = (freq * (uint64_t)us + 999999ull) / 1000000ull;
++	__asm__ volatile("mrs %0, cntpct_el0" : "=r"(start));
++	do {
++		__asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
++	} while ((now - start) < ticks);
++}
++
++static uint32_t
++ddv_gpu_poll_mask(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t want, uint32_t timeout_us)
++{
++	uint32_t val = ddv_gpu_rd32(base, off);
++
++	for (uint32_t i = 0; i < timeout_us; i++) {
++		if ((val & mask) == want) {
++			break;
++		}
++		ddv_gpu_udelay(1u);
++		val = ddv_gpu_rd32(base, off);
++	}
++	return val;
++}
++
++static int
++ddv_gpu_enable_branch(vm_offset_t base, uint32_t off, const char *name)
++{
++	uint32_t before = ddv_gpu_rd32(base, off);
++
++	ddv_gpu_wr32(base, off, before | 1u);
++	ddv_gpu_mb();
++	uint32_t after = ddv_gpu_poll_mask(base, off, CBCR_CLK_OFF, 0u, 500u);
++	printf("DDV GPU CLK: %s %#x->%#x\n", name, before, after);
++	return (after & CBCR_CLK_OFF) == 0u;
++}
++
++static void
++ddv_gpu_rcg_xo(vm_offset_t gpucc, uint32_t cmd_off, int force_root, const char *name)
++{
++	uint32_t cmd0 = ddv_gpu_rd32(gpucc, cmd_off);
++	uint32_t cfg0 = ddv_gpu_rd32(gpucc, cmd_off + 4u);
++	/* mode[13:12]=0 (bypass), src_sel[10:8]=0 (XO), hid_div[4:0]=1 (div 1) */
++	uint32_t cfg = (cfg0 & ~0x371fu) | 0x1u;
++
++	ddv_gpu_wr32(gpucc, cmd_off + 4u, cfg);
++	ddv_gpu_mb();
++	ddv_gpu_wr32(gpucc, cmd_off, cmd0 | CMD_UPDATE);
++	ddv_gpu_mb();
++	uint32_t cmd1 = ddv_gpu_poll_mask(gpucc, cmd_off, CMD_UPDATE, 0u, 500u);
++	if (force_root) {
++		ddv_gpu_wr32(gpucc, cmd_off, cmd1 | CMD_ROOT_EN);
++		ddv_gpu_mb();
++		cmd1 = ddv_gpu_poll_mask(gpucc, cmd_off, CBCR_CLK_OFF, 0u, 500u);
++	}
++	printf("DDV GPU RCG: %s cmd=%#x->%#x cfg=%#x->%#x\n", name, cmd0, cmd1, cfg0, cfg);
++}
++
++static void
++ddv_gpu_dump_smmu(void)
++{
++	vm_offset_t smmu = ml_io_map(DDV_SMMU_PA, DDV_SMMU_SIZE);
++
++	if (smmu == 0) {
++		printf("DDV GPU: ml_io_map(SMMU) failed\n");
++		return;
++	}
++	printf("DDV GPU SMMU: sCR0=%#x IDR0=%#x IDR1=%#x IDR2=%#x sGFSR=%#x\n",
++	    ddv_gpu_rd32(smmu, 0x000u),
++	    ddv_gpu_rd32(smmu, 0x020u),
++	    ddv_gpu_rd32(smmu, 0x024u),
++	    ddv_gpu_rd32(smmu, 0x028u),
++	    ddv_gpu_rd32(smmu, 0x048u));
++	for (uint32_t i = 0; i < 4u; i++) {
++		printf("DDV GPU SMMU: stream[%u] SMR=%#x S2CR=%#x\n",
++		    i,
++		    ddv_gpu_rd32(smmu, 0x800u + (i * 4u)),
++		    ddv_gpu_rd32(smmu, 0xc00u + (i * 4u)));
++	}
++}
++
++static void
++ddv_gpu_dump_rbbm(void)
++{
++	vm_offset_t gpu = ml_io_map(DDV_GPU_PA, DDV_GPU_SIZE);
++
++	if (gpu == 0) {
++		printf("DDV GPU: ml_io_map(GPU) failed\n");
++		return;
++	}
++	uint32_t ac0 = ddv_gpu_rd32(gpu, 0x0000u);   /* A5XX_RBBM_ALWAYS_COUNT */
++	ddv_gpu_udelay(10u);
++	uint32_t ac1 = ddv_gpu_rd32(gpu, 0x0000u);
++	uint32_t ao_lo = ddv_gpu_rd32(gpu, 0x1348u); /* 0x4d2 * 4 */
++	uint32_t ao_hi = ddv_gpu_rd32(gpu, 0x134cu); /* 0x4d3 * 4 */
++	uint32_t int0 = ddv_gpu_rd32(gpu, 0x1384u);  /* 0x4e1 * 4 */
++	uint32_t st = ddv_gpu_rd32(gpu, 0x13d4u);    /* 0x4f5 * 4 */
++	uint32_t st3 = ddv_gpu_rd32(gpu, 0x14c0u);   /* 0x530 * 4 */
++	printf("DDV GPU RBBM: AC=%#x->%#x AO=%#x:%#x\n", ac0, ac1, ao_hi, ao_lo);
++	printf("DDV GPU RBBM: INT0=%#x STATUS=%#x STATUS3=%#x\n", int0, st, st3);
++}
++
++/* All offsets are BYTE offsets = register index * 4. */
++static void
++ddv_gpu_liveness_and_trust(void)
++{
++	vm_offset_t gpu = ml_io_map(DDV_GPU_PA, DDV_GPU_SIZE);
++	vm_offset_t smmu = ml_io_map(DDV_SMMU_PA, DDV_SMMU_SIZE);
++
++	if (gpu == 0 || smmu == 0) {
++		printf("DDV GPU: mode 6: ml_io_map failed\n");
++		return;
++	}
++
++	/* INT_0_MASK: reg 0x38 -> byte 0xE0. Write/readback proves the register interface is live. */
++	uint32_t mask_orig = ddv_gpu_rd32(gpu, 0x0e0u);
++	ddv_gpu_wr32(gpu, 0x0e0u, 0xdeadbeef);
++	ddv_gpu_mb();
++	uint32_t mask_test = ddv_gpu_rd32(gpu, 0x0e0u);
++	ddv_gpu_wr32(gpu, 0x0e0u, mask_orig);
++	ddv_gpu_mb();
++	printf("DDV GPU LIVENESS: INT_0_MASK orig=%#x test=%#x\n", mask_orig, mask_test);
++
++	/* Perfctr: SEL_0 reg 0x46b -> 0x11AC = 1 (ALWAYS_ON); CNTL reg 0x464 -> 0x1190 = 1.
++	 * RBBM_0_LO/HI reg 0x3b0/0x3b1 -> 0xEC0/0xEC4. */
++	ddv_gpu_wr32(gpu, 0x11acu, 1);
++	ddv_gpu_wr32(gpu, 0x1190u, 1);
++	ddv_gpu_mb();
++	uint32_t t0_lo = ddv_gpu_rd32(gpu, 0x0ec0u);
++	uint32_t t0_hi = ddv_gpu_rd32(gpu, 0x0ec4u);
++	ddv_gpu_udelay(1000);
++	uint32_t t1_lo = ddv_gpu_rd32(gpu, 0x0ec0u);
++	uint32_t t1_hi = ddv_gpu_rd32(gpu, 0x0ec4u);
++	ddv_gpu_udelay(9000);
++	uint32_t t2_lo = ddv_gpu_rd32(gpu, 0x0ec0u);
++	uint32_t t2_hi = ddv_gpu_rd32(gpu, 0x0ec4u);
++	printf("DDV GPU PERF: RBBM_0 0ms=%#x:%#x 1ms=%#x:%#x 10ms=%#x:%#x\n",
++	    t0_hi, t0_lo, t1_hi, t1_lo, t2_hi, t2_lo);
++
++	/* Always-on counter reg 0x4d2/0x4d3 -> 0x1348/0x134C (was static 0x1f4 before). */
++	printf("DDV GPU AO: %#x:%#x\n", ddv_gpu_rd32(gpu, 0x134cu), ddv_gpu_rd32(gpu, 0x1348u));
++
++	/* SMMU CB0: global 0x05040000, CB0 at +0x8000. SCTLR 0x0, TCR 0x10,
++	 * TTBR0 0x20(lo)/0x24(hi), MAIR0 0x30, FSR 0x58. */
++	vm_offset_t cb0 = smmu + 0x8000u;
++	printf("DDV GPU SMMU CB0: SCTLR=%#x TCR=%#x MAIR0=%#x TTBR0=%#llx FSR=%#x\n",
++	    ddv_gpu_rd32(cb0, 0x000u), ddv_gpu_rd32(cb0, 0x010u), ddv_gpu_rd32(cb0, 0x030u),
++	    ((uint64_t)ddv_gpu_rd32(cb0, 0x024u) << 32) | ddv_gpu_rd32(cb0, 0x020u),
++	    ddv_gpu_rd32(cb0, 0x058u));
++}
++
++
++/* mode 7: the SECVID write test, alone, so a bad boot names it. */
++static void
++ddv_gpu_trust_test(void)
++{
++    vm_offset_t gpu = ml_io_map(DDV_GPU_PA, DDV_GPU_SIZE);
++    if (gpu == 0) { printf("DDV GPU TRUST: map failed\n"); return; }
++	/* SECVID_TRUST_CNTL: reg 0xf400 -> byte 0x3D000. Write 0 / readback = zap-bypass test. */
++	uint32_t trust_orig = ddv_gpu_rd32(gpu, 0x3d000u);
++	ddv_gpu_wr32(gpu, 0x3d000u, 0);
++	ddv_gpu_mb();
++	uint32_t trust_test = ddv_gpu_rd32(gpu, 0x3d000u);
++	printf("DDV GPU TRUST: SECVID_TRUST_CNTL orig=%#x after0=%#x writable=%d\n",
++	    trust_orig, trust_test, trust_test == 0);
++
++    printf("DDV GPU TRUST: test done\n");
++}
++
++/* mode 8: SMMU CB0 for SID 0, 3-level 4K tables, ATS1PR/PAR proof. Leaves SMMU on. */
++#include <sys/param.h>
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern pmap_t kernel_pmap;
++
++static uint64_t
++ddv_va_to_pa(vm_offset_t va)
++{
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)va);
++	if (pn == 0) {
++		return 0;
++	}
++	return ((uint64_t)pn << PAGE_SHIFT) + (va & PAGE_MASK);
++}
++
++static void
++ddv_gpu_dcache_clean(const void *addr, uint64_t len)
++{
++	uint64_t p = (uint64_t)(uintptr_t)addr & ~63ull;
++	uint64_t end = (uint64_t)(uintptr_t)addr + len;
++
++	for (; p < end; p += 64ull) {
++		__asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static uint64_t ddv_smmu_l1[512] __attribute__((aligned(4096)));
++static uint64_t ddv_smmu_l2_gpu[512] __attribute__((aligned(4096)));
++static uint64_t ddv_smmu_l2_ram[512] __attribute__((aligned(4096)));
++
++#define DDV_PTE_TABLE(p)         (((uint64_t)(p) & ~0xfffull) | 0x3ull)
++/* 2MB block: AttrIndx[4:2], SH[9:8]=OS(2), AF[10], PXN[53], XN[54], valid=0x1 */
++#define DDV_PTE_BLOCK_2M(p, ai)  (((uint64_t)(p) & ~0x1fffffull) | ((uint64_t)(ai) << 2) | (2ull << 8) | (1ull << 10) | (1ull << 53) | (1ull << 54) | 0x1ull)
++#define DDV_PTE_BLOCK_2M_X(p, ai) (((uint64_t)(p) & ~0x1fffffull) | ((uint64_t)(ai) << 2) | (2ull << 8) | (1ull << 10) | (1ull << 6) | 0x1ull)  /* RW+AF+AP01, no XN/PXN: CP ucode fetch is execute-checked */
++
++static void
++ddv_gpu_smmu_test(void)
++{
++	vm_offset_t smmu = ml_io_map(DDV_SMMU_PA, DDV_SMMU_SIZE);
++	vm_offset_t cb0;
++	uint64_t l1_pa, l2_gpu_pa, l2_ram_pa, ttbr0, par, far;
++	uint64_t gpu_l1, gpu_l2, ram_l1, ram_l2;
++	uint32_t cbar0_before, cba2r0_before;
++	uint32_t i, t;
++
++	if (smmu == 0) {
++		printf("DDV GPU SMMU8: map failed\n");
++		return;
++	}
++	cb0 = smmu + 0x8000u;                       /* KGSL_IOMMU_CB0_OFFSET, stride 1<<12 */
++
++	for (i = 0; i < 512u; i++) {
++		ddv_smmu_l1[i] = 0;
++		ddv_smmu_l2_gpu[i] = 0;
++		ddv_smmu_l2_ram[i] = 0;
++	}
++
++	l1_pa = ddv_va_to_pa((vm_offset_t)ddv_smmu_l1);
++	l2_gpu_pa = ddv_va_to_pa((vm_offset_t)ddv_smmu_l2_gpu);
++	l2_ram_pa = ddv_va_to_pa((vm_offset_t)ddv_smmu_l2_ram);
++	printf("DDV GPU SMMU8: l1_pa=%#llx l2_gpu_pa=%#llx l2_ram_pa=%#llx\n",
++	    l1_pa, l2_gpu_pa, l2_ram_pa);
++	if (l1_pa == 0 || l2_gpu_pa == 0 || l2_ram_pa == 0 ||
++	    (l1_pa & 0xfff) != 0 || (l2_gpu_pa & 0xfff) != 0 || (l2_ram_pa & 0xfff) != 0) {
++		printf("DDV GPU SMMU8: bad table PAs, aborting\n");
++		return;
++	}
++
++	/* Map GPU/SMMU 2MB block (0x05000000..0x051fffff) and RAM 2MB block covering l1_pa */
++	gpu_l1 = ((uint64_t)DDV_GPU_PA >> 30) & 0x1ffull;
++	gpu_l2 = ((uint64_t)DDV_GPU_PA >> 21) & 0x1ffull;
++	ram_l1 = (l1_pa >> 30) & 0x1ffull;
++	ram_l2 = (l1_pa >> 21) & 0x1ffull;
++
++	ddv_smmu_l1[gpu_l1] = DDV_PTE_TABLE(l2_gpu_pa);
++	ddv_smmu_l2_gpu[gpu_l2] = DDV_PTE_BLOCK_2M(DDV_GPU_PA, 2);      /* Device-nGnRE */
++
++	if (ram_l1 == gpu_l1) {
++		ddv_smmu_l2_gpu[ram_l2] = DDV_PTE_BLOCK_2M_X(l1_pa, 1);   /* Normal WBWA */
++	} else {
++		ddv_smmu_l1[ram_l1] = DDV_PTE_TABLE(l2_ram_pa);
++		ddv_smmu_l2_ram[ram_l2] = DDV_PTE_BLOCK_2M_X(l1_pa, 1);   /* Normal WBWA */
++	}
++
++	ddv_gpu_dcache_clean(ddv_smmu_l1, sizeof(ddv_smmu_l1));
++	ddv_gpu_dcache_clean(ddv_smmu_l2_gpu, sizeof(ddv_smmu_l2_gpu));
++	ddv_gpu_dcache_clean(ddv_smmu_l2_ram, sizeof(ddv_smmu_l2_ram));
++
++	cbar0_before = ddv_gpu_rd32(smmu, 0x1000u);
++	cba2r0_before = ddv_gpu_rd32(smmu, 0x1800u);
++	printf("DDV GPU SMMU8: before CBAR0=%#x CBA2R0=%#x gpu_l1=%llu gpu_l2=%llu ram_l1=%llu ram_l2=%llu\n",
++	    cbar0_before, cba2r0_before,
++	    (unsigned long long)gpu_l1, (unsigned long long)gpu_l2,
++	    (unsigned long long)ram_l1, (unsigned long long)ram_l2);
++
++	/* Ensure CB0 disabled; match SDM660 arm-smmu (TTBCR2/CBAR0/S2CR-before-SMR) + isolate each mb */
++#define DDV_BC(tag) do { \
++	uint32_t _d; \
++	printf("DDV GPU SMMU8: [%s]\n", tag); \
++	for (_d = 0; _d < 50u; _d++) { ddv_gpu_udelay(1000u); } \
++} while (0)
++	DDV_BC("01 cb0_sctlr=0");
++	ddv_gpu_wr32(cb0, 0x0u, 0x0u);
++	ddv_gpu_wr32(cb0, 0x58u, 0xffffffffu);      /* clear FSR */
++	ddv_gpu_wr32(smmu, 0x1800u, 0x1u);          /* CBA2R0: VA64=1 */
++	ddv_gpu_wr32(smmu, 0x1000u, 0x0001f300u);   /* CBAR0: S1_TRANS_S2_BYPASS | MEMATTR_WB | BPSHCFG_NSH */
++	ddv_gpu_mb();
++
++	ttbr0 = (l1_pa & 0x0000ffffffffffffull) | (1ull << 48); /* ASID=1 in [63:48] */
++	ddv_gpu_wr32(cb0, 0x38u, 0x0004ff44u);      /* S1_MAIR0: 0=NC 1=WBWA 2=Device-nGnRE */
++	ddv_gpu_wr32(cb0, 0x3cu, 0u);               /* S1_MAIR1 */
++	ddv_gpu_wr32(cb0, 0x10u, 0x00038011u);      /* TTBCR2: SEP_UPSTREAM | AS(16-bit) | PASize=36bit */
++	ddv_gpu_wr32(cb0, 0x30u, 0x00802519u);      /* TTBCR: EPD1=1 SH0=OS ORGN0/IRGN0=WBWA T0SZ=25 TG0=4K */
++	ddv_gpu_wr32(cb0, 0x34u, 0u);               /* CONTEXTIDR */
++	ddv_gpu_wr32(cb0, 0x20u, (uint32_t)(ttbr0 & 0xffffffffull));
++	ddv_gpu_wr32(cb0, 0x24u, (uint32_t)(ttbr0 >> 32));
++	ddv_gpu_mb();
++
++	DDV_BC("12 tlbiall");
++	ddv_gpu_wr32(cb0, 0x618u, 0u);              /* S1_TLBIALL */
++	ddv_gpu_wr32(cb0, 0x7f0u, 0u);              /* TLBSYNC */
++	ddv_gpu_mb();
++	for (i = 0; i < 1000u && (ddv_gpu_rd32(cb0, 0x7f4u) & 1u) != 0; i++) {
++		ddv_gpu_udelay(1);
++	}
++
++	/* Enable CB0 before binding stream (matches 0901) */
++	DDV_BC("15 cb0_sctlr=0x21");
++	ddv_gpu_wr32(cb0, 0x0u, 0x21u);             /* SCTLR: M | CFRE */
++	ddv_gpu_mb();
++	ddv_gpu_udelay(100);
++
++	printf("DDV GPU SMMU8: pre-SME sGFSR=%#x SMR0=%#x S2CR0=%#x\n",
++	    ddv_gpu_rd32(smmu, 0x48u), ddv_gpu_rd32(smmu, 0x800u), ddv_gpu_rd32(smmu, 0xc00u));
++	DDV_BC("16 rd_mmctrl");
++	printf("DDV GPU SMMU8: MICRO_MMU_CTRL(0x6000)=%#x\n", ddv_gpu_rd32(smmu, 0x6000u));
++
++	/* arm_smmu_write_sme() order: S2CR0 FIRST (with SHCFG_NSH), then SMR0, isolated mb() */
++	DDV_BC("17 s2cr0_wr");
++	ddv_gpu_wr32(smmu, 0xc00u, 0x00000300u);    /* S2CR0: TRANS(0) | CBNDX(0) | SHCFG_NSH(3<<8) */
++	DDV_BC("18 s2cr0_mb");
++	ddv_gpu_mb();
++	printf("DDV GPU SMMU8: S2CR0_rb=%#x\n", ddv_gpu_rd32(smmu, 0xc00u));
++
++	DDV_BC("19 smr0_wr");
++	ddv_gpu_wr32(smmu, 0x800u, 0x80000000u);    /* SMR0: VALID | SID=0 | MASK=0 */
++	DDV_BC("20 smr0_mb");
++	ddv_gpu_mb();
++	printf("DDV GPU SMMU8: SMR0_rb=%#x\n", ddv_gpu_rd32(smmu, 0x800u));
++
++	DDV_BC("21 regs_done");
++	printf("DDV GPU SMMU8: SCTLR=%#x TCR2=%#x TCR=%#x CBAR0=%#x CBA2R0=%#x SMR0=%#x S2CR0=%#x\n",
++	    ddv_gpu_rd32(cb0, 0x0u), ddv_gpu_rd32(cb0, 0x10u), ddv_gpu_rd32(cb0, 0x30u),
++	    ddv_gpu_rd32(smmu, 0x1000u), ddv_gpu_rd32(smmu, 0x1800u),
++	    ddv_gpu_rd32(smmu, 0x800u), ddv_gpu_rd32(smmu, 0xc00u));
++
++	for (t = 0; t < 3u; t++) {
++		uint64_t iova = (t == 0u) ? (uint64_t)DDV_GPU_PA :
++		    (t == 1u) ? (uint64_t)DDV_SMMU_PA : l1_pa;
++		uint64_t aligned = iova & ~0xfffull;
++		uint32_t atsr = 0;
++
++		DDV_BC("22 ats1pr");
++		ddv_gpu_wr32(cb0, 0x58u, 0xffffffffu);               /* clear FSR */
++		ddv_gpu_wr32(cb0, 0x804u, (uint32_t)(aligned >> 32)); /* ATS1PR hi first */
++		ddv_gpu_wr32(cb0, 0x800u, (uint32_t)aligned);         /* ATS1PR lo triggers walk */
++		ddv_gpu_mb();
++		for (i = 0; i < 1000u; i++) {
++			atsr = ddv_gpu_rd32(cb0, 0x8f0u);
++			if ((atsr & 1u) == 0u) {
++				break;
++			}
++			ddv_gpu_udelay(1);
++		}
++		par = ((uint64_t)ddv_gpu_rd32(cb0, 0x54u) << 32) | ddv_gpu_rd32(cb0, 0x50u);
++		far = ((uint64_t)ddv_gpu_rd32(cb0, 0x64u) << 32) | ddv_gpu_rd32(cb0, 0x60u);
++		printf("DDV GPU SMMU8: ATS[%u] iova=%#llx par=%#llx fault=%llu pa=%#llx atsr=%#x FSR=%#x FAR=%#llx FSYNR0=%#x\n",
++		    t, iova, par, (unsigned long long)(par & 1ull),
++		    (unsigned long long)(par & 0x0000fffffffff000ull),
++		    atsr, ddv_gpu_rd32(cb0, 0x58u), far, ddv_gpu_rd32(cb0, 0x68u));
++	}
++#undef DDV_BC
++}
++
++void
++ddv_gpu_probe_init(void)
++{
++	uint32_t mode = 0;
++
++	if (!PE_parse_boot_argn("ddvgpu", &mode, sizeof(mode)) || mode == 0) {
++		return;
++	}
++	printf("DDV GPU: probe mode=%u\n", mode);
++
++	vm_offset_t gcc52 = ml_io_map(DDV_GCC_52_PA, 0x4000u);
++	vm_offset_t gcc71 = ml_io_map(DDV_GCC_71_PA, 0x4000u);
++	vm_offset_t gpucc_pg = ml_io_map(DDV_GPUCC_ALIGN_PA, 0x4000u);
++	if (gcc52 == 0 || gcc71 == 0 || gpucc_pg == 0) {
++		printf("DDV GPU: ml_io_map(GCC/GPUCC) failed\n");
++		return;
++	}
++
++	vm_offset_t gpucc = gpucc_pg + DDV_GPUCC_OFF;
++	uint32_t g5200c = ddv_gpu_rd32(gcc52, 0x200cu);
++	uint32_t cfg_ahb = ddv_gpu_rd32(gcc71, 0x1004u);
++	uint32_t gpu_bimc = ddv_gpu_rd32(gcc71, 0x1010u);
++	uint32_t bimc_gfx = ddv_gpu_rd32(gcc71, 0x106cu);
++
++	printf("DDV GPU GCC: 5200c=%#x cfg_ahb=%#x\n", g5200c, cfg_ahb);
++	printf("DDV GPU GCC: gpu_bimc=%#x bimc_gfx=%#x\n", gpu_bimc, bimc_gfx);
++
++	uint32_t gx_dom = ddv_gpu_rd32(gpucc, 0x0130u);
++	uint32_t cx_bcr = ddv_gpu_rd32(gpucc, 0x1000u);
++	uint32_t cx_gdscr = ddv_gpu_rd32(gpucc, 0x1004u);
++	uint32_t cx_hw = ddv_gpu_rd32(gpucc, 0x1008u);
++	uint32_t cxo = ddv_gpu_rd32(gpucc, 0x1020u);
++	uint32_t rbcpr_rcg = ddv_gpu_rd32(gpucc, 0x1030u);
++	uint32_t rbcpr_bcr = ddv_gpu_rd32(gpucc, 0x1050u);
++	uint32_t rbcpr_cbcr = ddv_gpu_rd32(gpucc, 0x1054u);
++	uint32_t gfx3d_rcg = ddv_gpu_rd32(gpucc, 0x1070u);
++	uint32_t gx_bcr = ddv_gpu_rd32(gpucc, 0x1090u);
++	uint32_t gx_gdscr = ddv_gpu_rd32(gpucc, 0x1094u);
++	uint32_t gfx3d_cbcr = ddv_gpu_rd32(gpucc, 0x1098u);
++	uint32_t timer_rcg = ddv_gpu_rd32(gpucc, 0x10b0u);
++	uint32_t timer_cbcr = ddv_gpu_rd32(gpucc, 0x10d0u);
++	uint32_t spdm_bcr = ddv_gpu_rd32(gpucc, 0x10e0u);
++
++	printf("DDV GPU CC: gx_dom=%#x cx_bcr=%#x cx_gdscr=%#x cx_hw=%#x cxo=%#x\n",
++	    gx_dom, cx_bcr, cx_gdscr, cx_hw, cxo);
++	printf("DDV GPU CC: rbcpr(rcg=%#x bcr=%#x cbcr=%#x) spdm_bcr=%#x\n",
++	    rbcpr_rcg, rbcpr_bcr, rbcpr_cbcr, spdm_bcr);
++	printf("DDV GPU CC: gx_bcr=%#x gx_gdscr=%#x gfx3d(rcg=%#x cbcr=%#x) timer(rcg=%#x cbcr=%#x)\n",
++	    gx_bcr, gx_gdscr, gfx3d_rcg, gfx3d_cbcr, timer_rcg, timer_cbcr);
++
++	if (mode < 2u) {
++		return;
++	}
++
++	int cx_on = (cx_hw & GDSC_PWR_ON) != 0u;
++	int gx_on = (gx_gdscr & GDSC_PWR_ON) != 0u;
++	int ahb_on = (cfg_ahb & CBCR_CLK_OFF) == 0u;
++	int gfx3d_on = (gfx3d_cbcr & CBCR_CLK_OFF) == 0u;
++
++	if (mode >= 4u) {
++		ahb_on = ddv_gpu_enable_branch(gcc71, 0x1004u, "cfg_ahb");
++		(void)ddv_gpu_enable_branch(gcc71, 0x1010u, "gpu_bimc");
++		(void)ddv_gpu_enable_branch(gcc71, 0x106cu, "bimc_gfx");
++
++		/* gdsc_gpu_cx: clear SW_COLLAPSE on 0x1004, poll hw_ctrl 0x1008 */
++		uint32_t cx_pre = ddv_gpu_rd32(gpucc, 0x1004u);
++		ddv_gpu_wr32(gpucc, 0x1004u, cx_pre & ~GDSC_SW_COLLAPSE);
++		ddv_gpu_mb();
++		ddv_gpu_udelay(1u);
++		cx_hw = ddv_gpu_poll_mask(gpucc, 0x1008u, GDSC_PWR_ON, GDSC_PWR_ON, GDSC_TIMEOUT_US);
++		cx_gdscr = ddv_gpu_rd32(gpucc, 0x1004u);
++		cx_on = (cx_hw & GDSC_PWR_ON) != 0u;
++		printf("DDV GPU CX: gdscr=%#x->%#x hw=%#x on=%d\n", cx_pre, cx_gdscr, cx_hw, cx_on);
++	}
++
++	if (!cx_on || !ahb_on) {
++		printf("DDV GPU: skipping SMMU read (cx_on=%d ahb_on=%d)\n", cx_on, ahb_on);
++		return;
++	}
++	ddv_gpu_dump_smmu();
++
++	if (mode == 2u || mode == 4u) {
++		return;
++	}
++
++	if (mode >= 5u) {
++		/* qcom,force-enable-root-clk on gdsc_gpu_gx: bring gfx3d_clk_src up on XO */
++		ddv_gpu_rcg_xo(gpucc, 0x1070u, 1, "gfx3d");
++
++		/* gdsc_gpu_gx: sw_reset (0x1090), aon reset + unclamp (0x0130), uncollapse (0x1094) */
++		uint32_t bcr = ddv_gpu_rd32(gpucc, 0x1090u);
++		ddv_gpu_wr32(gpucc, 0x1090u, bcr | BCR_BLK_ARES_BIT);
++		ddv_gpu_mb();
++		ddv_gpu_udelay(2u);
++		ddv_gpu_wr32(gpucc, 0x1090u, bcr & ~BCR_BLK_ARES_BIT);
++		ddv_gpu_mb();
++
++		uint32_t dom = ddv_gpu_rd32(gpucc, 0x0130u);
++		ddv_gpu_wr32(gpucc, 0x0130u, dom | GMEM_RESET_MASK);
++		ddv_gpu_mb();
++		ddv_gpu_udelay(2u);
++		dom &= ~GMEM_RESET_MASK;
++		ddv_gpu_wr32(gpucc, 0x0130u, dom);
++		ddv_gpu_mb();
++		dom &= ~GMEM_CLAMP_IO_MASK;
++		ddv_gpu_wr32(gpucc, 0x0130u, dom);
++		ddv_gpu_mb();
++
++		uint32_t gx_pre = ddv_gpu_rd32(gpucc, 0x1094u);
++		ddv_gpu_wr32(gpucc, 0x1094u, gx_pre & ~GDSC_SW_COLLAPSE);
++		ddv_gpu_mb();
++		ddv_gpu_udelay(2u);
++		gx_gdscr = ddv_gpu_poll_mask(gpucc, 0x1094u, GDSC_PWR_ON, GDSC_PWR_ON, GDSC_TIMEOUT_US);
++		gx_dom = ddv_gpu_rd32(gpucc, 0x0130u);
++		gx_on = (gx_gdscr & GDSC_PWR_ON) != 0u;
++		printf("DDV GPU GX: bcr=%#x dom=%#x gdscr=%#x->%#x on=%d\n",
++		    ddv_gpu_rd32(gpucc, 0x1090u), gx_dom, gx_pre, gx_gdscr, gx_on);
++
++		if (!gx_on) {
++			printf("DDV GPU: skipping RBBM read (gx_on=0)\n");
++			return;
++		}
++		gfx3d_on = ddv_gpu_enable_branch(gpucc, 0x1098u, "gfx3d");
++		ddv_gpu_rcg_xo(gpucc, 0x10b0u, 0, "rbbmtimer");
++		(void)ddv_gpu_enable_branch(gpucc, 0x10d0u, "rbbmtimer");
++	}
++
++	if (!gx_on || !gfx3d_on) {
++		printf("DDV GPU: skipping RBBM read (gx_on=%d gfx3d_on=%d)\n", gx_on, gfx3d_on);
++		return;
++	}
++	ddv_gpu_dump_rbbm();
++
++	if (mode >= 6u) {
++		ddv_gpu_liveness_and_trust();
++	}
++
++	if (mode == 7u) {
++		ddv_gpu_trust_test();
++	}
++
++	if (mode >= 8u) {
++		ddv_gpu_smmu_test();
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/ddv_gpu_zap.c b/bsd/dev/ddv_gpu_zap.c
+new file mode 100644
+index 0000000..ad7bc14
+--- /dev/null
++++ b/bsd/dev/ddv_gpu_zap.c
+@@ -0,0 +1,562 @@
++/*
++ * Milestone B2a: Adreno 509/512 signed zap shader (a512_zap) probe & bring-up
++ * via Qualcomm TrustZone PAS 13 on Nokia 7.2 (ddv / SDM660).
++ *
++ * Boot-args:
++ *   ddvgpu=9         read-only SMC64/SMC32 IS_CALL_AVAIL + PIL_IS_SUPPORTED probe
++ *   ddvgpu=10        bypass 0x07 gate (subsys-pil-tz.c never calls it) and run
++ *                    PAS_INIT_IMAGE -> PAS_MEM_SETUP -> copy b02 -> PAS_AUTH_AND_RESET
++ *   ddvgpufw=<pa>    packed firmware blob PA (set by mkpayload.py --gpu-fw-dir)
++ *   ddvgpudelay=<s>  delay before worker thread runs (default 8s, after usbnet is up)
++ *   ddvscmmask=0|1   optional override: 0=SMC32, 1=SMC64 (unset=auto from IS_CALL_AVAIL)
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++
++#include <stdint.h>
++#include <sys/types.h>
++#include <sys/systm.h>
++#include <mach/mach_types.h>
++#include <mach/vm_types.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_static_ptovirt(vm_offset_t paddr);
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void sweet_dcache_flush(vm_offset_t addr, unsigned length);
++void ddv_gpu_zap_init(void);
++
++#define DDV_GPU_PAS_ID       13u
++#define DDV_SCM_SVC_BOOT     0x01u
++#define DDV_SCM_SVC_PIL      0x02u
++#define DDV_SCM_SVC_INFO     0x06u
++#define DDV_PIL_INIT_IMAGE   0x01u
++#define DDV_PIL_MEM_SETUP    0x02u
++#define DDV_PIL_AUTH_RESET   0x05u
++#define DDV_PIL_SHUTDOWN     0x06u
++#define DDV_PIL_SUPPORTED    0x07u
++#define DDV_GPU_ZAP_RESUME   0x0au
++#define DDV_HAS_IS_AVAIL     1
++#define DDV_IS_CALL_AVAIL    0x1u
++
++#define DDV_SMC64_MASK       0x40000000u
++#define DDV_SMC_ATOMIC_MASK  0x80000000u
++#define DDV_SCM_SIP_BASE     0x02000000u
++#define DDV_SCM_ARG_RW       2u
++/* SCM_ARGS(2, SCM_VAL, SCM_RW) from include/soc/qcom/scm.h */
++#define DDV_SCM_ARGS_2_VRW   (2u | (DDV_SCM_ARG_RW << 6))
++#define DDV_SCM_INTERRUPTED  1u
++#define DDV_SCM_V2_EBUSY     (-12)
++#define DDV_NSEC_PER_MSEC    1000000u
++
++#define DDV_PT_LOAD          1u
++#define DDV_MDT_TYPE_HASH    2u
++#define DDV_MDT_RELOC        (1u << 27)
++#define DDV_ZAP_ALIGN_MASK   0xfffffull
++
++struct ddv_gpu_fw_hdr {
++	char     magic[8];   /* "DDVGFW1\0" */
++	uint32_t version;    /* 1 */
++	uint32_t total_size;
++	uint32_t mdt_off;
++	uint32_t mdt_len;
++	uint32_t b02_off;
++	uint32_t b02_len;
++	uint32_t pm4_off;
++	uint32_t pm4_len;
++	uint32_t pfp_off;
++	uint32_t pfp_len;
++	uint64_t meta_pa;
++	uint64_t meta_sz;
++	uint64_t zap_pa;
++	uint64_t zap_sz;
++};
++
++struct ddv_scm_res {
++	uint64_t r0;
++	uint64_t r1;
++	uint64_t r2;
++	uint64_t r3;
++	uint64_t r6;
++	unsigned resumes;
++	unsigned retries;
++};
++
++static int ddv_zap_started;
++static int ddv_zap_wait;
++static uint32_t ddv_zap_mode;
++static uint32_t ddv_zap_delay_s = 8u;
++
++static void
++ddv_zap_sleep_ms(uint32_t ms)
++{
++	assert_wait_timeout((event_t)&ddv_zap_wait, THREAD_UNINT, ms, DDV_NSEC_PER_MSEC);
++	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
++static uint16_t
++ddv_rd16le(const uint8_t *p)
++{
++	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
++}
++
++static uint32_t
++ddv_rd32le(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static uint32_t
++ddv_scm_fn(uint32_t mask, uint32_t svc, uint32_t cmd)
++{
++	return mask | DDV_SCM_SIP_BASE | ((svc & 0xffu) << 8) | (cmd & 0xffu);
++}
++
++static void
++ddv_zero_bytes(volatile uint8_t *dst, uint64_t n)
++{
++	for (uint64_t i = 0; i < n; i++) {
++		dst[i] = 0u;
++	}
++}
++
++static void
++ddv_copy_bytes(volatile uint8_t *dst, const uint8_t *src, uint64_t n)
++{
++	for (uint64_t i = 0; i < n; i++) {
++		dst[i] = src[i];
++	}
++}
++
++static int
++ddv_range_ok(uint32_t off, uint32_t len, uint32_t total)
++{
++	return off <= total && len <= total - off;
++}
++
++static int
++ddv_is_ebusy(uint64_t r0)
++{
++	uint64_t hi = r0 >> 32;
++	return (int32_t)(r0 & 0xffffffffu) == DDV_SCM_V2_EBUSY &&
++	       (hi == 0u || hi == 0xffffffffu);
++}
++
++static uint64_t
++ddv_smc(uint64_t a[8])
++{
++	register uint64_t x0 __asm__("x0") = a[0], x1 __asm__("x1") = a[1];
++	register uint64_t x2 __asm__("x2") = a[2], x3 __asm__("x3") = a[3];
++	register uint64_t x4 __asm__("x4") = a[4], x5 __asm__("x5") = a[5];
++	register uint64_t x6 __asm__("x6") = a[6], x7 __asm__("x7") = a[7];
++
++	__asm__ volatile ("smc #0"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
++	      "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
++	    :
++	    : "x8", "x9", "x10", "x11", "x12", "x13",
++	      "x14", "x15", "x16", "x17", "memory");
++
++	a[0] = x0; a[1] = x1; a[2] = x2; a[3] = x3;
++	a[4] = x4; a[5] = x5; a[6] = x6; a[7] = x7;
++	return x0;
++}
++
++static uint64_t
++ddv_scm(uint32_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c,
++    int retry_busy, struct ddv_scm_res *out)
++{
++	int is64 = (fn & DDV_SMC64_MASK) != 0u;
++	uint64_t c_fn = is64 ? (uint64_t)fn : (uint64_t)(uint32_t)fn;
++	uint64_t c_ai = is64 ? arginfo : (uint64_t)(uint32_t)arginfo;
++	uint64_t c_a  = is64 ? a : (uint64_t)(uint32_t)a;
++	uint64_t c_b  = is64 ? b : (uint64_t)(uint32_t)b;
++	uint64_t c_c  = is64 ? c : (uint64_t)(uint32_t)c;
++	uint64_t args[8];
++	unsigned n = 0u, retries = 0u;
++
++	for (;;) {
++		args[0] = c_fn; args[1] = c_ai; args[2] = c_a; args[3] = c_b;
++		args[4] = c_c;  args[5] = 0u;   args[6] = 0u;  args[7] = 0u;
++		(void)ddv_smc(args);
++		for (n = 0u; args[0] == DDV_SCM_INTERRUPTED && n < 100000u; n++) {
++			uint64_t sess = args[6];
++			if ((fn & 0xffffu) == ((DDV_SCM_SVC_PIL << 8) | DDV_PIL_AUTH_RESET) &&
++			    (n == 0u || n == 16u || n == 256u || n == 4096u || n == 65536u)) {
++				printf("DDV GPU ZAP: auth_reset INTR n=%u sess=%#llx r1=%#llx\n",
++				    n, (unsigned long long)sess, (unsigned long long)args[1]);
++			}
++			args[0] = DDV_SCM_INTERRUPTED; args[1] = c_ai;
++			args[2] = c_a; args[3] = c_b; args[4] = c_c;
++			args[5] = 0u;  args[6] = sess; args[7] = 0u;
++			(void)ddv_smc(args);
++		}
++		if (!retry_busy || !ddv_is_ebusy(args[0]) || retries >= 50u) {
++			break;
++		}
++		retries++;
++		if ((fn & 0xffffu) == ((DDV_SCM_SVC_PIL << 8) | DDV_PIL_AUTH_RESET) &&
++		    (retries == 1u || retries == 25u)) {
++			printf("DDV GPU ZAP: auth_reset EBUSY retry=%u\n", retries);
++		}
++		ddv_zap_sleep_ms(10u);
++	}
++
++	if (out != NULL) {
++		out->r0 = args[0];
++		out->r1 = args[1];
++		out->r2 = args[2];
++		out->r3 = args[3];
++		out->r6 = args[6];
++		out->resumes = n;
++		out->retries = retries;
++	}
++	return args[0];
++}
++
++static void
++ddv_log_scm(const char *tag, const struct ddv_scm_res *r)
++{
++	printf("DDV GPU ZAP: %s r0=%#llx(%lld) r1=%#llx r2=%#llx r3=%#llx res=%u ebusy=%u\n",
++	    tag,
++	    (unsigned long long)r->r0, (long long)r->r0,
++	    (unsigned long long)r->r1, (unsigned long long)r->r2,
++	    (unsigned long long)r->r3, r->resumes, r->retries);
++}
++
++#if DDV_HAS_IS_AVAIL
++static int
++ddv_probe_avail(const char *name, uint32_t mask, uint32_t query_id)
++{
++	uint32_t call_fn = ddv_scm_fn(mask, DDV_SCM_SVC_INFO, DDV_IS_CALL_AVAIL) |
++	    DDV_SMC_ATOMIC_MASK;
++	struct ddv_scm_res r;
++
++	(void)ddv_scm(call_fn, 1u, query_id, 0u, 0u, 0, &r);
++	printf("DDV GPU ZAP: avail %-16s %s q=%#x r0=%#llx(%lld) r1=%#llx\n",
++	    name, (mask != 0u) ? "SMC64" : "SMC32", query_id,
++	    (unsigned long long)r.r0, (long long)r.r0, (unsigned long long)r.r1);
++	return (r.r0 == 0u && r.r1 != 0u);
++}
++#endif
++
++static uint32_t
++ddv_zap_rd32(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static void
++ddv_zap_wr32(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++ddv_zap_quiesce_smmu(void)
++{
++	vm_offset_t smmu = ml_io_map(0x05040000u, 0x10000u);
++	if (smmu == 0) {
++		printf("DDV GPU ZAP: quiesce_smmu map failed\n");
++		return;
++	}
++	printf("DDV GPU ZAP: quiesce_smmu pre sGFSR=%#x SMR0=%#x S2CR0=%#x SCTLR=%#x FSR=%#x\n",
++	    ddv_zap_rd32(smmu, 0x48u), ddv_zap_rd32(smmu, 0x800u),
++	    ddv_zap_rd32(smmu, 0xc00u), ddv_zap_rd32(smmu, 0x8000u),
++	    ddv_zap_rd32(smmu, 0x8058u));
++	ddv_zap_wr32(smmu, 0x800u, 0u);        /* SMR0: invalid */
++	ddv_zap_wr32(smmu, 0xc00u, 0x200ffu);  /* S2CR0: reset value */
++	ddv_zap_wr32(smmu, 0x8000u, 0u);       /* CB0.SCTLR: disable S1 */
++	ddv_zap_wr32(smmu, 0x8618u, 0u);       /* CB0.S1_TLBIALL */
++	ddv_zap_wr32(smmu, 0x87f0u, 0u);       /* CB0.TLBSYNC */
++	printf("DDV GPU ZAP: quiesce_smmu post sGFSR=%#x SMR0=%#x S2CR0=%#x SCTLR=%#x FSR=%#x\n",
++	    ddv_zap_rd32(smmu, 0x48u), ddv_zap_rd32(smmu, 0x800u),
++	    ddv_zap_rd32(smmu, 0xc00u), ddv_zap_rd32(smmu, 0x8000u),
++	    ddv_zap_rd32(smmu, 0x8058u));
++}
++
++static void
++ddv_gpu_zap_run(uint32_t mode)
++{
++	static const char want_magic[8] = { 'D', 'D', 'V', 'G', 'F', 'W', '1', '\0' };
++	static const uint32_t pas_list[4] = { 1u, 4u, 9u, 13u };
++	uint64_t fw_pa = 0;
++	uint32_t force_mask = 0xffu;
++	uint32_t scm_mask = DDV_SMC64_MASK;
++	vm_offset_t fw_va, meta_va, zap_va;
++	const struct ddv_gpu_fw_hdr *hdr;
++	const uint8_t *base, *mdt, *b02;
++	uint32_t phoff, phentsize, phnum;
++	uint32_t min_a = 0xffffffffu, max_a = 0u, seg_paddr = 0u;
++	uint32_t seg_filesz = 0u, seg_flags = 0u, seg_align = 0u;
++	uint32_t found = 0u, mem_sz, seg_off;
++	struct ddv_scm_res r;
++	int smc64_ok = 0, smc32_ok = 0;
++
++	(void)PE_parse_boot_argn("ddvgpufw", &fw_pa, sizeof(fw_pa));
++	if (fw_pa == 0) {
++		printf("DDV GPU ZAP: missing ddvgpufw boot-arg\n");
++		return;
++	}
++	fw_va = ml_static_ptovirt((vm_offset_t)fw_pa);
++	if (fw_va == 0) {
++		printf("DDV GPU ZAP: ml_static_ptovirt(%#llx) failed\n",
++		    (unsigned long long)fw_pa);
++		return;
++	}
++	hdr = (const struct ddv_gpu_fw_hdr *)fw_va;
++	base = (const uint8_t *)fw_va;
++	for (unsigned i = 0; i < 8u; i++) {
++		if (hdr->magic[i] != want_magic[i]) {
++			printf("DDV GPU ZAP: bad magic at %#llx\n",
++			    (unsigned long long)fw_pa);
++			return;
++		}
++	}
++	if (hdr->version != 1u || hdr->total_size < sizeof(*hdr) ||
++	    !ddv_range_ok(hdr->mdt_off, hdr->mdt_len, hdr->total_size) ||
++	    !ddv_range_ok(hdr->b02_off, hdr->b02_len, hdr->total_size) ||
++	    !ddv_range_ok(hdr->pm4_off, hdr->pm4_len, hdr->total_size) ||
++	    !ddv_range_ok(hdr->pfp_off, hdr->pfp_len, hdr->total_size) ||
++	    hdr->mdt_len < 52u || hdr->b02_len == 0u ||
++	    hdr->pm4_len < 12u || hdr->pfp_len < 12u) {
++		printf("DDV GPU ZAP: bad firmware header\n");
++		return;
++	}
++	if (hdr->meta_pa == 0 || hdr->meta_sz < hdr->mdt_len ||
++	    hdr->zap_pa == 0 || (hdr->zap_pa & DDV_ZAP_ALIGN_MASK) != 0 ||
++	    hdr->zap_sz < 0x2000u) {
++		printf("DDV GPU ZAP: bad carveouts meta=%#llx/%#llx zap=%#llx/%#llx\n",
++		    (unsigned long long)hdr->meta_pa, (unsigned long long)hdr->meta_sz,
++		    (unsigned long long)hdr->zap_pa, (unsigned long long)hdr->zap_sz);
++		return;
++	}
++
++	mdt = base + hdr->mdt_off;
++	b02 = base + hdr->b02_off;
++	if (mdt[0] != 0x7fu || mdt[1] != 'E' || mdt[2] != 'L' || mdt[3] != 'F' ||
++	    mdt[4] != 1u || mdt[5] != 1u) {
++		printf("DDV GPU ZAP: a512_zap.mdt not ELF32-LE\n");
++		return;
++	}
++	phoff = ddv_rd32le(mdt + 28);
++	phentsize = ddv_rd16le(mdt + 42);
++	phnum = ddv_rd16le(mdt + 44);
++	if (phnum == 0u || phentsize < 32u || phoff > hdr->mdt_len ||
++	    phnum > (hdr->mdt_len - phoff) / phentsize) {
++		printf("DDV GPU ZAP: invalid ELF phdr table\n");
++		return;
++	}
++	for (uint32_t i = 0; i < phnum; i++) {
++		const uint8_t *ph = mdt + phoff + (i * phentsize);
++		uint32_t p_type = ddv_rd32le(ph + 0);
++		uint32_t p_paddr = ddv_rd32le(ph + 12);
++		uint32_t p_filesz = ddv_rd32le(ph + 16);
++		uint32_t p_memsz = ddv_rd32le(ph + 20);
++		uint32_t p_flags = ddv_rd32le(ph + 24);
++		uint32_t p_align = ddv_rd32le(ph + 28);
++		uint32_t end;
++
++		if (p_type != DDV_PT_LOAD || p_memsz == 0u ||
++		    ((p_flags >> 24) & 7u) == DDV_MDT_TYPE_HASH) {
++			continue;
++		}
++		if (p_memsz > 0xfffff000u || p_paddr > 0xfffff000u - p_memsz) {
++			printf("DDV GPU ZAP: segment overflow\n");
++			return;
++		}
++		end = (p_paddr + p_memsz + 0xfffu) & ~0xfffu;
++		if (p_paddr < min_a) {
++			min_a = p_paddr;
++		}
++		if (end > max_a) {
++			max_a = end;
++		}
++		seg_paddr = p_paddr;
++		seg_filesz = p_filesz;
++		seg_flags = p_flags;
++		seg_align = p_align;
++		found++;
++	}
++	if (found != 1u || max_a <= min_a || (seg_flags & DDV_MDT_RELOC) == 0u) {
++		printf("DDV GPU ZAP: unexpected segments found=%u min=%#x max=%#x flags=%#x\n",
++		    found, min_a, max_a, seg_flags);
++		return;
++	}
++	mem_sz = max_a - min_a;
++	seg_off = seg_paddr - min_a;
++	if (mem_sz > hdr->zap_sz || hdr->b02_len > mem_sz - seg_off ||
++	    seg_filesz != hdr->b02_len) {
++		printf("DDV GPU ZAP: size mismatch mem_sz=%#x b02=%#x filesz=%#x off=%#x\n",
++		    mem_sz, hdr->b02_len, seg_filesz, seg_off);
++		return;
++	}
++
++	printf("DDV GPU ZAP: mode=%u fw=%#llx mdt=%u b02=%u\n",
++	    mode, (unsigned long long)fw_pa, hdr->mdt_len, hdr->b02_len);
++	printf("DDV GPU ZAP: pm4_ver=%#x(dw=%#x,len=%u) pfp_ver=%#x(dw=%#x,len=%u)\n",
++	    ddv_rd32le(base + hdr->pm4_off + 4u), ddv_rd32le(base + hdr->pm4_off + 8u), hdr->pm4_len,
++	    ddv_rd32le(base + hdr->pfp_off + 4u), ddv_rd32le(base + hdr->pfp_off + 8u), hdr->pfp_len);
++	printf("DDV GPU ZAP: meta=%#llx(%#llx) zap=%#llx mem_sz=%#x align=%#x flags=%#x\n",
++	    (unsigned long long)hdr->meta_pa, (unsigned long long)hdr->meta_sz,
++	    (unsigned long long)hdr->zap_pa, mem_sz, seg_align, seg_flags);
++
++#if DDV_HAS_IS_AVAIL
++	{
++		uint32_t self_q = ddv_scm_fn(0u, DDV_SCM_SVC_INFO, DDV_IS_CALL_AVAIL) |
++		    DDV_SMC_ATOMIC_MASK;
++		smc64_ok = ddv_probe_avail("IS_CALL_AVAIL", DDV_SMC64_MASK, self_q);
++		smc32_ok = ddv_probe_avail("IS_CALL_AVAIL", 0u, self_q);
++	}
++#endif
++	if (PE_parse_boot_argn("ddvscmmask", &force_mask, sizeof(force_mask)) &&
++	    (force_mask == 0u || force_mask == 1u)) {
++		scm_mask = (force_mask != 0u) ? DDV_SMC64_MASK : 0u;
++	} else if (smc64_ok) {
++		scm_mask = DDV_SMC64_MASK;
++	} else if (smc32_ok) {
++		scm_mask = 0u;
++	} else {
++		scm_mask = DDV_SMC64_MASK;
++	}
++	printf("DDV GPU ZAP: selected %s (mask=%#x, smc64_ok=%d smc32_ok=%d)\n",
++	    (scm_mask != 0u) ? "SMC64" : "SMC32", scm_mask, smc64_ok, smc32_ok);
++
++#if DDV_HAS_IS_AVAIL
++	(void)ddv_probe_avail("PAS_INIT_IMAGE", scm_mask, ddv_scm_fn(0u, DDV_SCM_SVC_PIL, DDV_PIL_INIT_IMAGE));
++	(void)ddv_probe_avail("PAS_MEM_SETUP",  scm_mask, ddv_scm_fn(0u, DDV_SCM_SVC_PIL, DDV_PIL_MEM_SETUP));
++	(void)ddv_probe_avail("PAS_AUTH_RESET", scm_mask, ddv_scm_fn(0u, DDV_SCM_SVC_PIL, DDV_PIL_AUTH_RESET));
++	(void)ddv_probe_avail("PAS_SHUTDOWN",   scm_mask, ddv_scm_fn(0u, DDV_SCM_SVC_PIL, DDV_PIL_SHUTDOWN));
++	(void)ddv_probe_avail("PIL_SUPPORTED",  scm_mask, ddv_scm_fn(0u, DDV_SCM_SVC_PIL, DDV_PIL_SUPPORTED));
++	(void)ddv_probe_avail("GPU_ZAP_RESUME", scm_mask, ddv_scm_fn(0u, DDV_SCM_SVC_BOOT, DDV_GPU_ZAP_RESUME));
++#endif
++
++	for (unsigned i = 0; i < 4u; i++) {
++		uint32_t pid = pas_list[i];
++		(void)ddv_scm(ddv_scm_fn(DDV_SMC64_MASK, DDV_SCM_SVC_PIL, DDV_PIL_SUPPORTED),
++		    1u, pid, 0u, 0u, 0, &r);
++		printf("DDV GPU ZAP: is_supported SMC64 pas=%u r0=%#llx(%lld) r1=%#llx\n",
++		    pid, (unsigned long long)r.r0, (long long)r.r0, (unsigned long long)r.r1);
++		(void)ddv_scm(ddv_scm_fn(0u, DDV_SCM_SVC_PIL, DDV_PIL_SUPPORTED),
++		    1u, pid, 0u, 0u, 0, &r);
++		printf("DDV GPU ZAP: is_supported SMC32 pas=%u r0=%#llx(%lld) r1=%#llx\n",
++		    pid, (unsigned long long)r.r0, (long long)r.r0, (unsigned long long)r.r1);
++	}
++
++	if (mode == 9u) {
++		printf("DDV GPU ZAP: probe done (use ddvgpu=10 to run PAS-13 load)\n");
++		return;
++	}
++
++	meta_va = ml_static_ptovirt((vm_offset_t)hdr->meta_pa);
++	zap_va = ml_static_ptovirt((vm_offset_t)hdr->zap_pa);
++	if (meta_va == 0 || zap_va == 0) {
++		printf("DDV GPU ZAP: carveout ptovirt failed\n");
++		return;
++	}
++
++	ddv_zero_bytes((volatile uint8_t *)meta_va, hdr->meta_sz);
++	ddv_copy_bytes((volatile uint8_t *)meta_va, mdt, hdr->mdt_len);
++	sweet_dcache_flush(meta_va, (unsigned)hdr->meta_sz);
++
++	printf("DDV GPU ZAP: calling PAS_INIT_IMAGE pas=13 meta=%#llx arginfo=%#x\n",
++	    (unsigned long long)hdr->meta_pa, DDV_SCM_ARGS_2_VRW);
++	ddv_zap_sleep_ms(50u);
++	(void)ddv_scm(ddv_scm_fn(scm_mask, DDV_SCM_SVC_PIL, DDV_PIL_INIT_IMAGE),
++	    DDV_SCM_ARGS_2_VRW, DDV_GPU_PAS_ID, hdr->meta_pa, 0u, 1, &r);
++	sweet_dcache_flush(meta_va, (unsigned)hdr->meta_sz);
++	ddv_log_scm("init_image", &r);
++	if (r.r0 != 0u || r.r1 != 0u) {
++		return;
++	}
++
++	printf("DDV GPU ZAP: calling PAS_MEM_SETUP pas=13 zap=%#llx mem_sz=%#x\n",
++	    (unsigned long long)hdr->zap_pa, mem_sz);
++	ddv_zap_sleep_ms(50u);
++	(void)ddv_scm(ddv_scm_fn(scm_mask, DDV_SCM_SVC_PIL, DDV_PIL_MEM_SETUP),
++	    3u, DDV_GPU_PAS_ID, hdr->zap_pa, mem_sz, 1, &r);
++	ddv_log_scm("mem_setup", &r);
++	if (r.r0 != 0u || r.r1 != 0u) {
++		(void)ddv_scm(ddv_scm_fn(scm_mask, DDV_SCM_SVC_PIL, DDV_PIL_SHUTDOWN),
++		    1u, DDV_GPU_PAS_ID, 0u, 0u, 1, &r);
++		ddv_log_scm("fail_shutdown", &r);
++		return;
++	}
++
++	ddv_zero_bytes((volatile uint8_t *)zap_va, mem_sz);
++	ddv_copy_bytes((volatile uint8_t *)(zap_va + seg_off), b02, hdr->b02_len);
++	sweet_dcache_flush(zap_va, (unsigned)mem_sz);
++
++	{
++		uint32_t nosmmu = 0u;
++		(void)PE_parse_boot_argn("ddvzapnosmmu", &nosmmu, sizeof(nosmmu));
++		if (nosmmu != 0u) {
++			ddv_zap_quiesce_smmu();
++		}
++		printf("DDV GPU ZAP: calling PAS_AUTH_AND_RESET pas=13 nosmmu=%u\n", nosmmu);
++	}
++	ddv_zap_sleep_ms(50u);
++	printf("DDV GPU ZAP: entering SMC AUTH_AND_RESET fn=%#x\n",
++	    ddv_scm_fn(scm_mask, DDV_SCM_SVC_PIL, DDV_PIL_AUTH_RESET));
++	(void)ddv_scm(ddv_scm_fn(scm_mask, DDV_SCM_SVC_PIL, DDV_PIL_AUTH_RESET),
++	    1u, DDV_GPU_PAS_ID, 0u, 0u, 1, &r);
++	ddv_log_scm("auth_and_reset", &r);
++	if (r.r0 != 0u || r.r1 != 0u) {
++		(void)ddv_scm(ddv_scm_fn(scm_mask, DDV_SCM_SVC_PIL, DDV_PIL_SHUTDOWN),
++		    1u, DDV_GPU_PAS_ID, 0u, 0u, 1, &r);
++		ddv_log_scm("fail_shutdown", &r);
++		return;
++	}
++
++	printf("DDV GPU ZAP: a512_zap AUTH_AND_RESET OK!\n");
++
++	if (mode >= 11u) {
++		extern void ddv_gpu_cp_run(uint32_t cp_mode,
++		    const uint8_t *pm4_fw, uint32_t pm4_len,
++		    const uint8_t *pfp_fw, uint32_t pfp_len,
++		    int zap_ok);
++		ddv_gpu_cp_run(mode, base + hdr->pm4_off, hdr->pm4_len,
++		    base + hdr->pfp_off, hdr->pfp_len, 1);
++	}
++}
++
++static void
++ddv_gpu_zap_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	if (ddv_zap_delay_s > 0u) {
++		printf("DDV GPU ZAP: sleeping %us before mode=%u\n",
++		    ddv_zap_delay_s, ddv_zap_mode);
++		ddv_zap_sleep_ms(ddv_zap_delay_s * 1000u);
++	}
++	ddv_gpu_zap_run(ddv_zap_mode);
++}
++
++void
++ddv_gpu_zap_init(void)
++{
++	uint32_t mode = 0u, delay_s = 8u;
++	thread_t th;
++
++	(void)PE_parse_boot_argn("ddvgpu", &mode, sizeof(mode));
++	if (mode < 9u || ddv_zap_started) {
++		return;
++	}
++	(void)PE_parse_boot_argn("ddvgpudelay", &delay_s, sizeof(delay_s));
++	ddv_zap_mode = mode;
++	ddv_zap_delay_s = delay_s;
++	ddv_zap_started = 1;
++	if (delay_s == 0u) {
++		ddv_gpu_zap_run(mode);
++		return;
++	}
++	if (kernel_thread_start(ddv_gpu_zap_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	} else {
++		printf("DDV GPU ZAP: kernel_thread_start failed\n");
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index a95ef3a..2d769c2 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -708,10 +708,14 @@
+ 	extern void sweet_sample_start(void);
+ 	extern void ddv_touch_init(void);
+ 	extern void ddv_keys_init(void);
++	extern void ddv_gpu_probe_init(void);
++	extern void ddv_gpu_zap_init(void);
+ 	(void)sweet_emmc_init();
+ 	sweet_sample_start();
+ 	ddv_touch_init();
+ 	ddv_keys_init();
++	ddv_gpu_probe_init();
++	ddv_gpu_zap_init();
+ #endif
+ 
+ #if CONFIG_PROC_UUID_POLICY
