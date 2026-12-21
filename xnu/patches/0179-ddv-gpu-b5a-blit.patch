@@ -1,0 +1,406 @@
+diff --git a/bsd/dev/ddv_gpu_cp.c b/bsd/dev/ddv_gpu_cp.c
+--- a/bsd/dev/ddv_gpu_cp.c
++++ b/bsd/dev/ddv_gpu_cp.c
+@@ -155,6 +155,56 @@
+ #define DDV_FB_BASE_PA                      0x9D400000ull
+ #define DDV_FB_STRIDE                       4320u
+ #define DDV_FB_W                            1080u
++
++/* Milestone B5a (mode 14): A5xx 2D blitter (CP_BLIT / BLIT_OP_SCALE) */
++#define CP_TYPE4_PKT                        (4u << 28)
++#define CP_BLIT                             0x2Cu
++#define CP_SET_RENDER_MODE                  0x6Cu
++#define A5XX_RENDER_MODE_BLIT2D             5u
++#define A5XX_RENDER_MODE_END2D              8u
++#define A5XX_CP_BLIT_OP_SCALE               3u
++
++/* Mesa a5xx.xml / adreno_common.xml register offsets & enums */
++#define A5XX_RB_MODE_CNTL                   0x0CC6u
++#define A5XX_HLSQ_MODE_CNTL                 0x0E06u
++#define A5XX_SP_MODE_CNTL                   0x0EC2u
++#define A5XX_TPL1_MODE_CNTL                 0x0F02u
++#define A5XX_TPL1_A2D_SRC_TEXTURE_INFO      0x2000u
++#define A5XX_SP_A2D_OUTPUT_INFO             0x2040u
++#define A5XX_RB_2D_BLIT_CNTL                0x2100u
++#define A5XX_RB_2D_SRC_INFO                 0x2107u
++#define A5XX_RB_2D_DST_INFO                 0x2110u
++#define A5XX_GRAS_2D_BLIT_CNTL              0x2180u
++#define A5XX_GRAS_2D_SRC_INFO               0x2181u
++#define A5XX_GRAS_2D_DST_INFO               0x2182u
++#define A5XX_UNKNOWN_2184                   0x2184u
++#define A5XX_GRAS_CL_CNTL                   0xE000u
++#define A5XX_RB_CNTL                        0xE140u
++#define A5XX_RB_RENDER_CNTL                 0xE141u
++#define A5XX_RB_CNTL_BYPASS                 (1u << 17)
++
++#define A5XX_RB5_R8G8B8A8_UNORM             0x30u
++#define A5XX_TILE5_LINEAR                   0u
++#define A5XX_SWAP_WZYX                      0u
++#define A5XX_ROP_COPY                       12u
++#define A5XX_R2D_UNORM8                     0u
++#define A5XX_OUTPUT_IFMT_2D_FLOAT           0u
++#define A5XX_2D_BLIT_CNTL_COPY_UNORM8       ((1u << 31) | (A5XX_R2D_UNORM8 << 28) | (A5XX_ROP_COPY << 23))
++
++/* Scratch layout (fits inside worst-case 32 KB headroom when rb_off=0x7fff) */
++#define DDV_SCRATCH_B5A_FENCE_OFF           0x110ull
++#define DDV_B5A_SRC_OFF                     0x1000ull
++#define DDV_B5A_GUARD_OFF                   0x2000ull
++#define DDV_B5A_DST_OFF                     0x3000ull
++#define DDV_B5A_IB1_OFF                     0x4000ull
++#define DDV_B5A_IB1_DWORDS                  2048u /* 8 KB */
++#define DDV_B5A_FENCE_BEFORE                0xCAFE0000u
++#define DDV_B5A_FENCE_1                     0xB5A00001u
++#define DDV_B5A_FENCE_2                     0xB5A00002u
++#define DDV_B5A_TILE_W                      64u
++#define DDV_B5A_TILE_H                      16u
++#define DDV_B5A_FB_Y                        32u
++#define DDV_B5A_FB_TILES_X                  16u /* 1024 px wide */
+ #define CP_INDIRECT_BUFFER                  0x3Fu
+ #define DDV_RPTR_SENTINEL                   0xDEAD0000u
+ 
+@@ -372,6 +422,18 @@
+ 	    (ddv_pm4_parity(opcode) << 23);
+ }
+ 
++static inline uint32_t
++ddv_cp_type4(uint32_t regindx, uint32_t cnt)
++{
++	return CP_TYPE4_PKT | (cnt & 0x7fu) |
++	    (ddv_pm4_parity(cnt) << 7) |
++	    ((regindx & 0x3ffffu) << 8) |
++	    (ddv_pm4_parity(regindx) << 27);
++}
++
++static void ddv_cp_run_b5a_blit(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t cb0,
++    uint32_t *rb, uint8_t *scratch, uint64_t scratch_pa, uint32_t wptr);
++
+ static int
+ ddv_cp_map_2m(uint64_t l1_used[3], uint32_t *nused, uint64_t blk_pa,
+     uint64_t attr_idx)
+@@ -1131,6 +1193,12 @@
+ 		return;
+ 	}
+ 
++	/* Milestone B5a (mode 14): 2D blitter (CP_BLIT / BLIT_OP_SCALE) test */
++	if (cp_mode == 14u) {
++		ddv_cp_run_b5a_blit(gpu, smmu, cb0, rb, scratch, scratch_pa, wptr);
++		return;
++	}
++
+ 	/* Step 4 (B3): CP_INDIRECT_BUFFER (IB1) -> paint FB stripe + write B3 fence */
+ 	{
+ 		uint32_t *ib = (uint32_t *)(scratch + DDV_SCRATCH_IB1_OFF);
+@@ -1192,3 +1260,313 @@
+ 		}
+ 	}
+ }
++
++static uint32_t
++ddv_b5a_offscreen_px(uint32_t x, uint32_t y)
++{
++	uint32_t r = (y * 17u + 3u) & 0xffu;
++	uint32_t g = (x * 3u + 11u) & 0xffu;
++	uint32_t b = ((x ^ y) * 5u + 7u) & 0xffu;
++	return 0xFF000000u | (r << 16) | (g << 8) | b;
++}
++
++static uint32_t
++ddv_b5a_bar_px(uint32_t y)
++{
++	if (y < 4u) {
++		return 0xFFFF0000u; /* red */
++	} else if (y < 8u) {
++		return 0xFF00FF00u; /* green */
++	} else if (y < 12u) {
++		return 0xFF0000FFu; /* blue */
++	}
++	return 0xFFFFFFFFu; /* white */
++}
++
++static int
++ddv_b5a_emit_setup(uint32_t *ib, uint32_t *len_io)
++{
++	uint32_t n = *len_io;
++	/* hbb=0 (SDM660 highest_bank_bit unverified; unused for TILE5_LINEAR) */
++	const uint32_t hbb = 0u;
++
++	if (n + 20u > DDV_B5A_IB1_DWORDS) {
++		return 0;
++	}
++	ib[n++] = ddv_cp_type4(A5XX_RB_RENDER_CNTL, 1u);
++	ib[n++] = 0x00000008u;
++	ib[n++] = ddv_cp_type4(A5XX_RB_2D_BLIT_CNTL, 1u);
++	ib[n++] = A5XX_2D_BLIT_CNTL_COPY_UNORM8;
++	ib[n++] = ddv_cp_type4(A5XX_GRAS_2D_BLIT_CNTL, 1u);
++	ib[n++] = A5XX_2D_BLIT_CNTL_COPY_UNORM8;
++	ib[n++] = ddv_cp_type4(A5XX_UNKNOWN_2184, 1u);
++	ib[n++] = 0x00000009u;
++	ib[n++] = ddv_cp_type4(A5XX_RB_CNTL, 1u);
++	ib[n++] = A5XX_RB_CNTL_BYPASS;
++	ib[n++] = ddv_cp_type4(A5XX_RB_MODE_CNTL, 1u);
++	ib[n++] = hbb << 1;
++	ib[n++] = ddv_cp_type4(A5XX_SP_MODE_CNTL, 1u);
++	ib[n++] = (1u << 2) | 0x8u; /* CONSTANT_DEMOTION_ENABLE | 0x8 */
++	ib[n++] = ddv_cp_type4(A5XX_TPL1_MODE_CNTL, 1u);
++	ib[n++] = 0x00000244u | (hbb << 7);
++	ib[n++] = ddv_cp_type4(A5XX_HLSQ_MODE_CNTL, 1u);
++	ib[n++] = 0x00000002u;
++	ib[n++] = ddv_cp_type4(A5XX_GRAS_CL_CNTL, 1u);
++	ib[n++] = 0x00000181u;
++	*len_io = n;
++	return 1;
++}
++
++static int
++ddv_b5a_emit_blit(uint32_t *ib, uint32_t *len_io,
++    uint64_t src_pa, uint32_t src_pitch, uint32_t src_w, uint32_t src_h,
++    uint64_t dst_pa, uint32_t dst_pitch, uint32_t dst_h,
++    uint32_t dst_x, uint32_t dst_y)
++{
++	uint32_t n = *len_io;
++	uint32_t surf_info = A5XX_RB5_R8G8B8A8_UNORM |
++	    (A5XX_TILE5_LINEAR << 8) | (A5XX_SWAP_WZYX << 10);
++	uint32_t src_array_pitch = src_pitch * src_h;
++	uint32_t dst_array_pitch = dst_pitch * dst_h;
++	uint32_t src_size = ((src_pitch >> 6) & 0xffffu) |
++	    (((src_array_pitch >> 6) & 0xffffu) << 16);
++	uint32_t dst_size = ((dst_pitch >> 6) & 0xffffu) |
++	    (((dst_array_pitch >> 6) & 0xffffu) << 16);
++	uint32_t tpl1_size = (src_w & 0x7fffu) | ((src_h & 0x7fffu) << 15);
++	uint32_t tpl1_pitch = ((src_pitch >> 6) & 0x7fffu) << 9;
++	uint32_t sp_out = (A5XX_OUTPUT_IFMT_2D_FLOAT << 1) |
++	    (A5XX_RB5_R8G8B8A8_UNORM << 3);
++
++	if ((src_pa & 0x3full) != 0ull || (dst_pa & 0x3full) != 0ull ||
++	    (src_pitch & 0x3fu) != 0u || (dst_pitch & 0x3fu) != 0u ||
++	    (src_array_pitch >> 6) > 0xffffu || (dst_array_pitch >> 6) > 0xffffu ||
++	    n + 43u > DDV_B5A_IB1_DWORDS) {
++		return 0;
++	}
++
++	ib[n++] = ddv_cp_type7(CP_SET_RENDER_MODE, 1u);
++	ib[n++] = A5XX_RENDER_MODE_BLIT2D;
++
++	ib[n++] = ddv_cp_type4(A5XX_RB_2D_SRC_INFO, 9u);
++	ib[n++] = surf_info;
++	ib[n++] = (uint32_t)(src_pa & 0xffffffffull);
++	ib[n++] = (uint32_t)(src_pa >> 32);
++	ib[n++] = src_size;
++	ib[n++] = 0u;
++	ib[n++] = 0u;
++	ib[n++] = 0u;
++	ib[n++] = 0u;
++	ib[n++] = 0u;
++
++	ib[n++] = ddv_cp_type4(A5XX_GRAS_2D_SRC_INFO, 1u);
++	ib[n++] = surf_info;
++
++	ib[n++] = ddv_cp_type4(A5XX_RB_2D_DST_INFO, 9u);
++	ib[n++] = surf_info;
++	ib[n++] = (uint32_t)(dst_pa & 0xffffffffull);
++	ib[n++] = (uint32_t)(dst_pa >> 32);
++	ib[n++] = dst_size;
++	ib[n++] = 0u;
++	ib[n++] = 0u;
++	ib[n++] = 0u;
++	ib[n++] = 0u;
++	ib[n++] = 0u;
++
++	ib[n++] = ddv_cp_type4(A5XX_GRAS_2D_DST_INFO, 1u);
++	ib[n++] = surf_info;
++
++	ib[n++] = ddv_cp_type4(A5XX_TPL1_A2D_SRC_TEXTURE_INFO, 5u);
++	ib[n++] = surf_info;
++	ib[n++] = tpl1_size;
++	ib[n++] = (uint32_t)(src_pa & 0xffffffffull);
++	ib[n++] = (uint32_t)(src_pa >> 32);
++	ib[n++] = tpl1_pitch;
++
++	ib[n++] = ddv_cp_type4(A5XX_SP_A2D_OUTPUT_INFO, 1u);
++	ib[n++] = sp_out;
++
++	ib[n++] = ddv_cp_type7(CP_BLIT, 5u);
++	ib[n++] = A5XX_CP_BLIT_OP_SCALE;
++	ib[n++] = 0u;
++	ib[n++] = ((src_w - 1u) & 0x3fffu) | (((src_h - 1u) & 0x3fffu) << 16);
++	ib[n++] = (dst_x & 0x3fffu) | ((dst_y & 0x3fffu) << 16);
++	ib[n++] = ((dst_x + src_w - 1u) & 0x3fffu) |
++	    (((dst_y + src_h - 1u) & 0x3fffu) << 16);
++
++	ib[n++] = ddv_cp_type7(CP_SET_RENDER_MODE, 1u);
++	ib[n++] = A5XX_RENDER_MODE_END2D;
++	ib[n++] = ddv_cp_type7(CP_WAIT_FOR_IDLE, 0u);
++
++	*len_io = n;
++	return 1;
++}
++
++static int
++ddv_b5a_submit_ib(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t cb0,
++    uint32_t *rb, uint8_t *scratch, uint64_t scratch_pa,
++    uint32_t *wptr_io, uint64_t ib_pa, uint32_t ib_len,
++    uint32_t fence_val, const char *tag)
++{
++	uint64_t fence_pa = scratch_pa + DDV_SCRATCH_B5A_FENCE_OFF;
++	uint32_t wptr = *wptr_io, rptr = 0u, mem = 0u, fence = 0u;
++	uint32_t fsr = 0u, sg = 0u, st = 0u, i;
++
++	*(volatile uint32_t *)(scratch + DDV_SCRATCH_B5A_FENCE_OFF) = DDV_B5A_FENCE_BEFORE;
++	ddv_cp_dcache_clean(scratch, 0x6000ull);
++
++	rb[wptr++] = ddv_cp_type7(CP_INDIRECT_BUFFER, 3u);
++	rb[wptr++] = (uint32_t)(ib_pa & 0xffffffffull);
++	rb[wptr++] = (uint32_t)(ib_pa >> 32);
++	rb[wptr++] = ib_len;
++	rb[wptr++] = ddv_cp_type7(CP_WAIT_MEM_WRITES, 0u);
++	rb[wptr++] = ddv_cp_type7(CP_EVENT_WRITE, 4u);
++	rb[wptr++] = A5XX_CACHE_FLUSH_TS; /* no IRQ bit; fence poll only */
++	rb[wptr++] = (uint32_t)(fence_pa & 0xffffffffull);
++	rb[wptr++] = (uint32_t)(fence_pa >> 32);
++	rb[wptr++] = fence_val;
++	rb[wptr++] = ddv_cp_type7(CP_WAIT_FOR_IDLE, 0u);
++	ddv_cp_dcache_clean(rb, (uint64_t)wptr * 4ull);
++	*wptr_io = wptr;
++
++	ddv_gpu_reg_wr(gpu, A5XX_CP_RB_WPTR, wptr);
++	ddv_cp_mb();
++
++	for (i = 0u; i < 500u; i++) {
++		ddv_cp_dcache_inval(scratch, 0x140ull);
++		rptr = ddv_gpu_reg_rd(gpu, A5XX_CP_RB_RPTR);
++		mem = *(const volatile uint32_t *)(scratch + DDV_SCRATCH_RPTR_OFF);
++		fence = *(const volatile uint32_t *)(scratch + DDV_SCRATCH_B5A_FENCE_OFF);
++		fsr = ddv_cp_rd32(cb0, 0x58u);
++		sg = ddv_cp_rd32(smmu, 0x48u);
++		if (sg != 0u || (fsr & ~0x600u) != 0u) {
++			break;
++		}
++		if (rptr == wptr && fence == fence_val) {
++			break;
++		}
++		ddv_cp_udelay(1000u);
++	}
++	st = ddv_gpu_reg_rd(gpu, A5XX_RBBM_STATUS);
++	printf("DDV GPU B5a [%s]: rptr=%u mem=%u wptr=%u ib_len=%u fence=%#x sGFSR=%#x cb0_FSR=%#x st=%#x int0=%#x ms=%u\n",
++	    tag, rptr, mem, wptr, ib_len, fence, sg, fsr, st,
++	    ddv_gpu_reg_rd(gpu, A5XX_RBBM_INT_0_STATUS), i);
++	if (rptr == wptr && fence == fence_val && sg == 0u && (fsr & ~0x600u) == 0u) {
++		return 1;
++	}
++	ddv_cp_dump_diag(gpu, smmu, cb0, tag);
++	return 0;
++}
++
++static void
++ddv_cp_run_b5a_blit(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t cb0,
++    uint32_t *rb, uint8_t *scratch, uint64_t scratch_pa, uint32_t wptr)
++{
++	uint32_t *src = (uint32_t *)(scratch + DDV_B5A_SRC_OFF);
++	uint32_t *guard = (uint32_t *)(scratch + DDV_B5A_GUARD_OFF);
++	uint32_t *dst = (uint32_t *)(scratch + DDV_B5A_DST_OFF);
++	uint32_t *ib = (uint32_t *)(scratch + DDV_B5A_IB1_OFF);
++	uint64_t src_pa = scratch_pa + DDV_B5A_SRC_OFF;
++	uint64_t dst_pa = scratch_pa + DDV_B5A_DST_OFF;
++	uint64_t ib_pa = scratch_pa + DDV_B5A_IB1_OFF;
++	uint32_t ib_len, x, y, col, ok, matches = 0u, dead = 0u, mismatches = 0u, guard_dirty = 0u;
++
++	printf("DDV GPU B5a: src_pa=%#llx dst_pa=%#llx ib_pa=%#llx\n",
++	    (unsigned long long)src_pa, (unsigned long long)dst_pa,
++	    (unsigned long long)ib_pa);
++
++	/* Step 5a: 64-byte-aligned offscreen 64x16 RGBA copy (CPU-verified) */
++	for (y = 0u; y < DDV_B5A_TILE_H; y++) {
++		for (x = 0u; x < DDV_B5A_TILE_W; x++) {
++			src[y * DDV_B5A_TILE_W + x] = ddv_b5a_offscreen_px(x, y);
++			dst[y * DDV_B5A_TILE_W + x] = 0xDEADBEEFu;
++		}
++	}
++	for (x = 0u; x < 1024u; x++) {
++		guard[x] = 0u;
++	}
++
++	ib_len = 0u;
++	if (!ddv_b5a_emit_setup(ib, &ib_len) ||
++	    !ddv_b5a_emit_blit(ib, &ib_len, src_pa, 256u, DDV_B5A_TILE_W, DDV_B5A_TILE_H,
++	        dst_pa, 256u, DDV_B5A_TILE_H, 0u, 0u)) {
++		printf("DDV GPU B5a [offscreen]: emit failed (len=%u)\n", ib_len);
++		return;
++	}
++	ok = ddv_b5a_submit_ib(gpu, smmu, cb0, rb, scratch, scratch_pa, &wptr,
++	    ib_pa, ib_len, DDV_B5A_FENCE_1, "b5a_offscreen");
++	if (!ok) {
++		return;
++	}
++
++	ddv_cp_dcache_inval(scratch + DDV_B5A_GUARD_OFF, 0x2000ull);
++	for (x = 0u; x < 1024u; x++) {
++		if (guard[x] != 0u) {
++			guard_dirty++;
++		}
++	}
++	for (y = 0u; y < DDV_B5A_TILE_H; y++) {
++		for (x = 0u; x < DDV_B5A_TILE_W; x++) {
++			uint32_t exp = ddv_b5a_offscreen_px(x, y);
++			uint32_t got = dst[y * DDV_B5A_TILE_W + x];
++			if (got == exp) {
++				matches++;
++			} else {
++				if (got == 0xDEADBEEFu) {
++					dead++;
++				}
++				if (mismatches < 4u) {
++					printf("DDV GPU B5a [mismatch]: (%u,%u) got=%#x exp=%#x\n",
++					    x, y, got, exp);
++				}
++				mismatches++;
++			}
++		}
++	}
++	printf("DDV GPU B5a [verify]: match=%u/1024 dead=%u mismatch=%u guard_dirty=%u\n",
++	    matches, dead, mismatches, guard_dirty);
++	if (matches != 1024u || guard_dirty != 0u) {
++		return;
++	}
++	printf("DDV GPU CP: MILESTONE B5a OFFSCREEN PASS!\n");
++
++	/* Step 5b: two-pass 4-bar banner (y=32..47, x=0..1023) on 0x9D400000 */
++	for (y = 0u; y < DDV_B5A_TILE_H; y++) {
++		uint32_t c = ddv_b5a_bar_px(y);
++		for (x = 0u; x < DDV_B5A_TILE_W; x++) {
++			src[y * DDV_B5A_TILE_W + x] = c;
++		}
++	}
++
++	ib_len = 0u;
++	if (!ddv_b5a_emit_setup(ib, &ib_len)) {
++		printf("DDV GPU B5a [fb]: setup emit failed\n");
++		return;
++	}
++	{
++		uint64_t even_pa = DDV_FB_BASE_PA + (uint64_t)DDV_B5A_FB_Y * (uint64_t)DDV_FB_STRIDE;
++		uint64_t odd_raw = DDV_FB_BASE_PA + (uint64_t)(DDV_B5A_FB_Y + 1u) * (uint64_t)DDV_FB_STRIDE;
++		uint64_t odd_pa = odd_raw & ~0x3full;
++		uint32_t odd_x = (uint32_t)((odd_raw & 0x3full) >> 2); /* 8 px = 32 B */
++		uint32_t fb_pitch2 = DDV_FB_STRIDE * 2u; /* 8640 = 135 * 64 */
++
++		for (col = 0u; col < DDV_B5A_FB_TILES_X; col++) {
++			if (!ddv_b5a_emit_blit(ib, &ib_len, src_pa, 512u, DDV_B5A_TILE_W, 8u,
++			    even_pa, fb_pitch2, 8u, col * DDV_B5A_TILE_W, 0u)) {
++				printf("DDV GPU B5a [fb]: even emit failed col=%u len=%u\n", col, ib_len);
++				return;
++			}
++		}
++		for (col = 0u; col < DDV_B5A_FB_TILES_X; col++) {
++			if (!ddv_b5a_emit_blit(ib, &ib_len, src_pa + 256ull, 512u, DDV_B5A_TILE_W, 8u,
++			    odd_pa, fb_pitch2, 8u, odd_x + col * DDV_B5A_TILE_W, 0u)) {
++				printf("DDV GPU B5a [fb]: odd emit failed col=%u len=%u\n", col, ib_len);
++				return;
++			}
++		}
++	}
++	if (ddv_b5a_submit_ib(gpu, smmu, cb0, rb, scratch, scratch_pa, &wptr,
++	    ib_pa, ib_len, DDV_B5A_FENCE_2, "b5a_fb")) {
++		printf("DDV GPU CP: MILESTONE B5a PASS! (y=%u..%u red/green/blue/white)\n",
++		    DDV_B5A_FB_Y, DDV_B5A_FB_Y + DDV_B5A_TILE_H - 1u);
++	}
++}
