@@ -1,0 +1,72 @@
+name: mesa
+
+on:
+  workflow_dispatch:
+    inputs:
+      drivers:
+        description: Mesa gallium drivers
+        default: "softpipe,freedreno"
+  push:
+    branches: [main, topaz, ddv-sprout]
+    paths:
+      - "userland/mesa/**"
+      - "userland/gpu/rgputest.c"
+      - ".github/workflows/mesa.yml"
+
+concurrency:
+  group: mesa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode & inspect iPhoneOS SDK
+        run: |
+          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "IOS_SDK=$SDK" >> "$GITHUB_ENV"
+          echo "SDK=$SDK"
+          ls -la "$SDK/System/Library/Frameworks/IOKit.framework" || true
+          if [ ! -f "$SDK/System/Library/Frameworks/IOKit.framework/Headers/IOKitLib.h" ]; then
+            echo "::warning::IOKit/IOKitLib.h ontbreekt in iPhoneOS.sdk (check macOS SDK fallback)"
+            ls -la "$SDK/System/Library/Frameworks/IOKit.framework/Headers" || true
+          fi
+          which bison flex ninja python3 || true
+          bison --version | head -n 1 || true
+          flex --version | head -n 1 || true
+
+      - name: Build libOSMesa.8.dylib (Mesa 25.0.7)
+        env:
+          DRIVERS: ${{ inputs.drivers || 'softpipe,freedreno' }}
+        run: |
+          bash userland/mesa/mk-mesa-mac.sh
+
+      - name: Build rgputest
+        run: |
+          CC=$(xcrun --sdk iphoneos -f clang)
+          mkdir -p userland/mesa/build-mesa/out
+          "$CC" -target arm64-apple-ios16.0 -isysroot "$IOS_SDK" \
+            -O2 -Wall -Wextra \
+            -o userland/mesa/build-mesa/out/rgputest \
+            userland/gpu/rgputest.c \
+            -framework IOKit -framework CoreFoundation
+          codesign -f -s - userland/mesa/build-mesa/out/rgputest
+          ls -lh userland/mesa/build-mesa/out
+
+      - name: Upload Mesa artifacts & logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesa-osmesa-arm64
+          path: |
+            userland/mesa/build-mesa/out/*
+            userland/mesa/build-mesa/meson-setup.log
+            userland/mesa/build-mesa/ninja.log
+            userland/mesa/build-mesa/build-*/meson-logs/meson-log.txt
