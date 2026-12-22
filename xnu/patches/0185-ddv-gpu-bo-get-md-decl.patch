@@ -1,0 +1,13 @@
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 1af2747..7bfa5d8 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -74,6 +74,8 @@ int ddv_gpu_bo_get_info(uint64_t owner, uint32_t handle,
+     struct ddv_gpu_bo_info *out);
+ int ddv_gpu_bo_get_kmap(uint64_t owner, uint32_t handle,
+     vm_offset_t *va_out, uint64_t *size_out);
++int ddv_gpu_bo_get_md(uint64_t owner, uint32_t handle, void **md_out,
++    uint64_t *size_out);
+ typedef int (*ddv_gpu_import_pa_fn)(void *ctx, uint64_t off, uint64_t *pa_out);
+ typedef void (*ddv_gpu_import_rel_fn)(void *ctx);
+ int ddv_gpu_bo_import(uint64_t owner, uint64_t size, uint32_t flags,
