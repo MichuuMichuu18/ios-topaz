@@ -1,0 +1,592 @@
+From: ddv-xnu <ddv@local>
+Subject: [PATCH] ddv-0183: start RedwoodGPU, convert CLOCK_MONOTONIC_RAW timeouts, wire IOSurface import
+
+---
+diff --git a/bsd/dev/ddv_gpu_core.h b/bsd/dev/ddv_gpu_core.h
+--- a/bsd/dev/ddv_gpu_core.h
++++ b/bsd/dev/ddv_gpu_core.h
+@@ -55,6 +55,14 @@
+     struct ddv_gpu_bo_info *out);
+ int ddv_gpu_bo_get_kmap(uint64_t owner, uint32_t handle,
+     vm_offset_t *va_out, uint64_t *size_out);
++typedef int (*ddv_gpu_import_pa_fn)(void *ctx, uint64_t off, uint64_t *pa_out);
++typedef void (*ddv_gpu_import_rel_fn)(void *ctx);
++int ddv_gpu_bo_import(uint64_t owner, uint64_t size, uint32_t flags,
++    void *va, void *import_ctx,
++    ddv_gpu_import_pa_fn pa_fn, ddv_gpu_import_rel_fn rel_fn,
++    uint32_t *handle_out);
++int ddv_gpu_bo_get_import_ctx(uint64_t owner, uint32_t handle,
++    void **ctx_out);
+ int ddv_gpu_bo_close(uint64_t owner, uint32_t handle);
+ int ddv_gpu_bo_rw(uint64_t owner, uint32_t handle, uint64_t off,
+     void *buf, size_t len, int is_write);
+diff --git a/bsd/dev/ddv_gpu_core.c b/bsd/dev/ddv_gpu_core.c
+--- a/bsd/dev/ddv_gpu_core.c
++++ b/bsd/dev/ddv_gpu_core.c
+@@ -98,6 +98,9 @@
+ 	uint64_t size;
+ 	uint64_t iova;
+ 	uint32_t last_fence;
++	int imported;
++	void *import_ctx;
++	ddv_gpu_import_rel_fn import_rel;
+ };
+ 
+ struct ddv_queue {
+@@ -774,9 +777,133 @@
+ 	return 0;
+ }
+ 
++static int
++ddv_smmu_map_gem_import(uint64_t iova, uint64_t size,
++    void *import_ctx, ddv_gpu_import_pa_fn pa_fn)
++{
++	uint32_t npages = (uint32_t)((size + 0xfffull) >> 12);
++	uint32_t k;
++
++	if (iova < DDV_GPU_IOVA_BASE ||
++	    (uint64_t)npages * 0x1000ull > DDV_GPU_IOVA_SIZE - (iova - DDV_GPU_IOVA_BASE)) {
++		return EINVAL;
++	}
++	for (k = 0u; k < npages; k++) {
++		uint64_t cur = iova + (uint64_t)k * 0x1000ull;
++		uint64_t off = cur - DDV_GPU_IOVA_BASE;
++		uint32_t l2i = (uint32_t)(off >> 21);
++		uint32_t l3i = (uint32_t)((off >> 12) & 0x1ffu);
++		uint64_t pa = 0ull;
++		int err;
++
++		if (l2i >= DDV_MAX_L3_GEM) {
++			if (k > 0u) {
++				ddv_smmu_unmap_gem(iova, (uint64_t)k * 0x1000ull);
++			}
++			return ENOMEM;
++		}
++		err = pa_fn(import_ctx, (uint64_t)k * 0x1000ull, &pa);
++		if (err != 0 || pa == 0ull || (pa & 0xfffull) != 0ull) {
++			if (k > 0u) {
++				ddv_smmu_unmap_gem(iova, (uint64_t)k * 0x1000ull);
++			}
++			return (err != 0) ? err : EINVAL;
++		}
++		ddv_l3_gem[l2i][l3i] = DDV_PTE_PAGE_4K(pa);
++		ddv_dcache_clean(&ddv_l3_gem[l2i][l3i], 8ull);
++	}
++	ddv_smmu_tlbi_all();
++	return 0;
++}
++
++int
++ddv_gpu_bo_import(uint64_t owner, uint64_t size, uint32_t flags,
++    void *va, void *import_ctx,
++    ddv_gpu_import_pa_fn pa_fn, ddv_gpu_import_rel_fn rel_fn,
++    uint32_t *handle_out)
++{
++	uint64_t alloc_sz, iova;
++	uint32_t i;
++	int err;
++
++	if (!g_ready || handle_out == NULL || pa_fn == NULL || rel_fn == NULL ||
++	    size == 0ull || size > DDV_GPU_MAX_BO_SIZE) {
++		return EINVAL;
++	}
++	alloc_sz = (size + 0xfffull) & ~0xfffull;
++	if (alloc_sz == 0ull || alloc_sz > DDV_GPU_MAX_BO_SIZE) {
++		return EINVAL;
++	}
++	if (va != NULL) {
++		ddv_dcache_clean(va, size);
++	}
++
++	lck_mtx_lock(&ddv_gpu_mtx);
++	for (i = 0u; i < DDV_GPU_MAX_BOS; i++) {
++		if (!g_bos[i].used) {
++			break;
++		}
++	}
++	if (i >= DDV_GPU_MAX_BOS) {
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		return ENOSPC;
++	}
++	iova = ddv_iova_alloc_locked(alloc_sz);
++	if (iova == 0ull) {
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		return ENOMEM;
++	}
++	err = ddv_smmu_map_gem_import(iova, size, import_ctx, pa_fn);
++	if (err != 0) {
++		ddv_iova_free_locked(iova, alloc_sz);
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		return err;
++	}
++	g_bos[i].used = 1;
++	g_bos[i].handle = g_next_handle++;
++	if (g_next_handle == 0u) {
++		g_next_handle = 1u;
++	}
++	g_bos[i].flags = flags;
++	g_bos[i].owner = owner;
++	g_bos[i].va = va;
++	g_bos[i].alloc_size = alloc_sz;
++	g_bos[i].size = size;
++	g_bos[i].iova = iova;
++	g_bos[i].last_fence = 0u;
++	g_bos[i].imported = 1;
++	g_bos[i].import_ctx = import_ctx;
++	g_bos[i].import_rel = rel_fn;
++	*handle_out = g_bos[i].handle;
++	lck_mtx_unlock(&ddv_gpu_mtx);
++	return 0;
++}
++
++int
++ddv_gpu_bo_get_import_ctx(uint64_t owner, uint32_t handle, void **ctx_out)
++{
++	struct ddv_bo *bo;
++
++	if (ctx_out == NULL) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&ddv_gpu_mtx);
++	bo = ddv_bo_find_locked(owner, handle);
++	if (bo == NULL) {
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		return ENOENT;
++	}
++	*ctx_out = bo->imported ? bo->import_ctx : NULL;
++	lck_mtx_unlock(&ddv_gpu_mtx);
++	return 0;
++}
++
+ static void
+-ddv_bo_free_locked(struct ddv_bo *bo)
+-{
++ddv_bo_free_locked(struct ddv_bo *bo,
++    ddv_gpu_import_rel_fn *rel_fn_out, void **rel_ctx_out)
++{
++	*rel_fn_out = NULL;
++	*rel_ctx_out = NULL;
+ 	if (bo->last_fence != 0u) {
+ 		ddv_fence_refresh();
+ 		if (g_completed_fence < bo->last_fence) {
+@@ -788,7 +915,12 @@
+ 	}
+ 	ddv_smmu_unmap_gem(bo->iova, bo->alloc_size);
+ 	ddv_iova_free_locked(bo->iova, bo->alloc_size);
+-	kfree_data(bo->va, (vm_size_t)bo->alloc_size);
++	if (bo->imported) {
++		*rel_fn_out = bo->import_rel;
++		*rel_ctx_out = bo->import_ctx;
++	} else if (bo->va != NULL) {
++		kfree_data(bo->va, (vm_size_t)bo->alloc_size);
++	}
+ 	bzero(bo, sizeof(*bo));
+ }
+ 
+@@ -803,8 +935,13 @@
+ 		lck_mtx_unlock(&ddv_gpu_mtx);
+ 		return ENOENT;
+ 	}
+-	ddv_bo_free_locked(bo);
+-	lck_mtx_unlock(&ddv_gpu_mtx);
++	ddv_gpu_import_rel_fn rel_fn = NULL;
++	void *rel_ctx = NULL;
++	ddv_bo_free_locked(bo, &rel_fn, &rel_ctx);
++	lck_mtx_unlock(&ddv_gpu_mtx);
++	if (rel_fn != NULL) {
++		rel_fn(rel_ctx);
++	}
+ 	return 0;
+ }
+ 
+@@ -816,7 +953,14 @@
+ 	lck_mtx_lock(&ddv_gpu_mtx);
+ 	for (i = 0u; i < DDV_GPU_MAX_BOS; i++) {
+ 		if (g_bos[i].used && g_bos[i].owner == owner) {
+-			ddv_bo_free_locked(&g_bos[i]);
++			ddv_gpu_import_rel_fn rel_fn = NULL;
++			void *rel_ctx = NULL;
++			ddv_bo_free_locked(&g_bos[i], &rel_fn, &rel_ctx);
++			if (rel_fn != NULL) {
++				lck_mtx_unlock(&ddv_gpu_mtx);
++				rel_fn(rel_ctx);
++				lck_mtx_lock(&ddv_gpu_mtx);
++			}
+ 		}
+ 	}
+ 	for (i = 0u; i < DDV_GPU_MAX_QUEUES; i++) {
+@@ -842,6 +986,10 @@
+ 	if (bo == NULL) {
+ 		lck_mtx_unlock(&ddv_gpu_mtx);
+ 		return ENOENT;
++	}
++	if (bo->va == NULL) {
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		return EIO;
+ 	}
+ 	if (off > bo->size || (uint64_t)len > bo->size - off) {
+ 		lck_mtx_unlock(&ddv_gpu_mtx);
+@@ -892,7 +1040,7 @@
+ 			}
+ 		}
+ 	}
+-	if ((op & (DDV_PREP_READ | DDV_PREP_WRITE)) != 0u) {
++	if (va != NULL && (op & (DDV_PREP_READ | DDV_PREP_WRITE)) != 0u) {
+ 		ddv_dcache_inval(va, sz);
+ 	}
+ 	return 0;
+@@ -909,7 +1057,9 @@
+ 		lck_mtx_unlock(&ddv_gpu_mtx);
+ 		return ENOENT;
+ 	}
+-	ddv_dcache_clean(bo->va, bo->alloc_size);
++	if (bo->va != NULL) {
++		ddv_dcache_clean(bo->va, bo->alloc_size);
++	}
+ 	lck_mtx_unlock(&ddv_gpu_mtx);
+ 	return 0;
+ }
+@@ -999,7 +1149,9 @@
+ 	}
+ 	/* Clean all referenced BOs before handing them to the GPU */
+ 	for (i = 0u; i < nr_bos; i++) {
+-		ddv_dcache_clean(bptrs[i]->va, bptrs[i]->alloc_size);
++		if (bptrs[i]->va != NULL) {
++			ddv_dcache_clean(bptrs[i]->va, bptrs[i]->alloc_size);
++		}
+ 	}
+ 
+ 	/* 4 dwords per IB1 + WFI(1) + WAIT_MEM_WRITES(1) + CACHE_FLUSH_TS(5) */
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -17,11 +17,15 @@
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOReturn.h>
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOMemoryDescriptor.h>
++#include <kern/clock.h>
+ #include <kern/task.h>
++#include "SweetSurface.h"
+ #include <pexpert/pexpert.h>
+ #include <sys/errno.h>
+ #include <stdint.h>
+@@ -70,6 +74,14 @@
+     struct ddv_gpu_bo_info *out);
+ int ddv_gpu_bo_get_kmap(uint64_t owner, uint32_t handle,
+     vm_offset_t *va_out, uint64_t *size_out);
++typedef int (*ddv_gpu_import_pa_fn)(void *ctx, uint64_t off, uint64_t *pa_out);
++typedef void (*ddv_gpu_import_rel_fn)(void *ctx);
++int ddv_gpu_bo_import(uint64_t owner, uint64_t size, uint32_t flags,
++    void *va, void *import_ctx,
++    ddv_gpu_import_pa_fn pa_fn, ddv_gpu_import_rel_fn rel_fn,
++    uint32_t *handle_out);
++int ddv_gpu_bo_get_import_ctx(uint64_t owner, uint32_t handle,
++    void **ctx_out);
+ int ddv_gpu_bo_close(uint64_t owner, uint32_t handle);
+ int ddv_gpu_bo_cpu_prep(uint64_t owner, uint32_t handle, uint32_t op,
+     int64_t tv_sec, int64_t tv_nsec);
+@@ -285,6 +297,68 @@
+ 	}
+ }
+ 
++static void
++rgpu_abs_to_rel_timeout(int64_t tv_sec, int64_t tv_nsec,
++    int64_t *rel_sec, int64_t *rel_nsec)
++{
++	if (tv_sec < 0 || tv_nsec < 0 || tv_nsec >= 1000000000LL) {
++		*rel_sec = tv_sec;
++		*rel_nsec = tv_nsec;
++		return;
++	}
++	if ((uint64_t)tv_sec >= 1000000000ull) {
++		*rel_sec = 3600;
++		*rel_nsec = 0;
++		return;
++	}
++	uint64_t now_ns = 0ull;
++	absolutetime_to_nanoseconds(mach_continuous_time(), &now_ns);
++	uint64_t target_ns = (uint64_t)tv_sec * 1000000000ull + (uint64_t)tv_nsec;
++	if (target_ns <= now_ns) {
++		*rel_sec = 0;
++		*rel_nsec = 0;
++		return;
++	}
++	uint64_t diff_ns = target_ns - now_ns;
++	*rel_sec = (int64_t)(diff_ns / 1000000000ull);
++	*rel_nsec = (int64_t)(diff_ns % 1000000000ull);
++}
++
++static int
++rgpu_surface_import_pa(void *ctx, uint64_t off, uint64_t *pa_out)
++{
++	SweetSurface *surf = (SweetSurface *)ctx;
++	if (surf == NULL || surf->memory == NULL ||
++	    off >= (uint64_t)surf->memory->getLength()) {
++		return EFAULT;
++	}
++	IOByteCount segLen = 0;
++	addr64_t pa = surf->memory->getPhysicalSegment(
++	    (IOByteCount)off, &segLen, kIOMemoryMapperNone);
++	if (pa == 0 || segLen == 0 || (pa & 0xfffull) != 0ull) {
++		return EINVAL;
++	}
++	if (segLen < 0x1000u && off + 0x1000ull <= (uint64_t)surf->memory->getLength()) {
++		return EINVAL;
++	}
++	*pa_out = (uint64_t)pa;
++	return 0;
++}
++
++static void
++rgpu_surface_import_rel(void *ctx)
++{
++	SweetSurface *surf = (SweetSurface *)ctx;
++	if (surf == NULL) {
++		return;
++	}
++	if (surf->memory != NULL) {
++		surf->memory->complete();
++		surf->memory->release();
++	}
++	surf->release();
++}
++
+ static int
+ rgpu_copy_user(task_t task, uint64_t uaddr, void *kbuf, size_t len, bool is_write)
+ {
+@@ -327,6 +401,7 @@
+ private:
+ 	task_t   fTask;
+ 	uint64_t fOwner;
++	IOLock  *fLock;
+ 
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID,
+@@ -351,6 +426,8 @@
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
++	setProperty(kIOUserClientClassKey, "RedwoodGPUUserClient");
++	registerService();
+ 	IOLog("REDWOOD GPU: started (Adreno 512 IOKit bridge)\n");
+ 	return true;
+ }
+@@ -394,6 +471,10 @@
+ 	if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) {
+ 		return false;
+ 	}
++	fLock = IOLockAlloc();
++	if (fLock == NULL) {
++		return false;
++	}
+ 	fTask = owningTask;
+ 	fOwner = rgpu_alloc_owner();
+ 	return true;
+@@ -408,20 +489,31 @@
+ IOReturn
+ RedwoodGPUUserClient::clientClose(void)
+ {
++	uint64_t owner;
++	if (fLock != NULL) {
++		IOLockLock(fLock);
++	}
++	owner = __atomic_exchange_n(&fOwner, 0ull, __ATOMIC_ACQ_REL);
++	if (fLock != NULL) {
++		IOLockUnlock(fLock);
++	}
++	if (owner != 0ull) {
++		ddv_gpu_owner_cleanup(owner);
++	}
++	terminate();
++	return kIOReturnSuccess;
++}
++
++void
++RedwoodGPUUserClient::free(void)
++{
+ 	uint64_t owner = __atomic_exchange_n(&fOwner, 0ull, __ATOMIC_ACQ_REL);
+ 	if (owner != 0ull) {
+ 		ddv_gpu_owner_cleanup(owner);
+ 	}
+-	terminate();
+-	return kIOReturnSuccess;
+-}
+-
+-void
+-RedwoodGPUUserClient::free(void)
+-{
+-	uint64_t owner = __atomic_exchange_n(&fOwner, 0ull, __ATOMIC_ACQ_REL);
+-	if (owner != 0ull) {
+-		ddv_gpu_owner_cleanup(owner);
++	if (fLock != NULL) {
++		IOLockFree(fLock);
++		fLock = NULL;
+ 	}
+ 	IOUserClient::free();
+ }
+@@ -441,7 +533,32 @@
+ 	if (owner == 0ull || type == 0u) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	int err = ddv_gpu_bo_get_kmap(owner, type, &va, &sz);
++	void *ctx = NULL;
++	IOLockLock(fLock);
++	owner = __atomic_load_n(&fOwner, __ATOMIC_ACQUIRE);
++	if (owner == 0ull) {
++		IOLockUnlock(fLock);
++		return kIOReturnNotOpen;
++	}
++	int err = ddv_gpu_bo_get_import_ctx(owner, type, &ctx);
++	if (err != 0) {
++		IOLockUnlock(fLock);
++		return rgpu_errno_to_ioret(err);
++	}
++	if (ctx != NULL) {
++		SweetSurface *surf = (SweetSurface *)ctx;
++		if (surf->memory == NULL) {
++			IOLockUnlock(fLock);
++			return kIOReturnNotFound;
++		}
++		surf->memory->retain();
++		*options = surf->mapCache;
++		*memory = surf->memory;
++		IOLockUnlock(fLock);
++		return kIOReturnSuccess;
++	}
++	err = ddv_gpu_bo_get_kmap(owner, type, &va, &sz);
++	IOLockUnlock(fLock);
+ 	if (err != 0) {
+ 		return rgpu_errno_to_ioret(err);
+ 	}
+@@ -534,11 +651,14 @@
+ 	}
+ 	case RGPU_SEL_MSM_GEM_CPU_PREP: {
+ 		struct rgpu_drm_msm_gem_cpu_prep a;
++		int64_t rel_sec = 0, rel_nsec = 0;
+ 		if (!rgpu_in(args, &a, (uint32_t)sizeof(a))) {
+ 			return kIOReturnBadArgument;
+ 		}
++		rgpu_abs_to_rel_timeout(a.timeout.tv_sec, a.timeout.tv_nsec,
++		    &rel_sec, &rel_nsec);
+ 		int err = ddv_gpu_bo_cpu_prep(owner, a.handle, a.op,
+-		    a.timeout.tv_sec, a.timeout.tv_nsec);
++		    rel_sec, rel_nsec);
+ 		if (err != 0) {
+ 			return rgpu_errno_to_ioret(err);
+ 		}
+@@ -562,7 +682,10 @@
+ 		if (!rgpu_in(args, &a, (uint32_t)sizeof(a))) {
+ 			return kIOReturnBadArgument;
+ 		}
+-		int err = ddv_gpu_bo_close(owner, a.handle);
++		IOLockLock(fLock);
++		owner = __atomic_load_n(&fOwner, __ATOMIC_ACQUIRE);
++		int err = (owner != 0ull) ? ddv_gpu_bo_close(owner, a.handle) : EBADF;
++		IOLockUnlock(fLock);
+ 		if (err != 0) {
+ 			return rgpu_errno_to_ioret(err);
+ 		}
+@@ -646,19 +769,78 @@
+ 	}
+ 	case RGPU_SEL_MSM_WAIT_FENCE: {
+ 		struct rgpu_drm_msm_wait_fence a;
++		int64_t rel_sec = 0, rel_nsec = 0;
+ 		if (!rgpu_in(args, &a, (uint32_t)sizeof(a))) {
+ 			return kIOReturnBadArgument;
+ 		}
+-		int err = ddv_gpu_wait_fence(a.fence,
+-		    a.timeout.tv_sec, a.timeout.tv_nsec);
++		rgpu_abs_to_rel_timeout(a.timeout.tv_sec, a.timeout.tv_nsec,
++		    &rel_sec, &rel_nsec);
++		int err = ddv_gpu_wait_fence(a.fence, rel_sec, rel_nsec);
+ 		if (err != 0) {
+ 			return rgpu_errno_to_ioret(err);
+ 		}
+ 		rgpu_out(args, &a, (uint32_t)sizeof(a));
+ 		return kIOReturnSuccess;
+ 	}
+-	case RGPU_SEL_SURFACE:
+-		return kIOReturnUnsupported;
++	case RGPU_SEL_SURFACE: {
++		struct rgpu_surface_req req;
++		if (!rgpu_in(args, &req, (uint32_t)sizeof(req))) {
++			return kIOReturnBadArgument;
++		}
++		SweetSurface *surf = sweet_surface_copy(req.surface);
++		if (surf == NULL || surf->memory == NULL) {
++			OSSafeReleaseNULL(surf);
++			return kIOReturnNotFound;
++		}
++		uint64_t md_len = (uint64_t)surf->memory->getLength();
++		uint64_t len = (md_len != 0ull) ? md_len : (uint64_t)surf->allocSize;
++		req.size = len;
++		req.offset = surf->offset + (surf->wrapped ? surf->wrapDelta : 0u);
++		req.row_bytes = surf->bytesPerRow;
++		req.width = surf->width;
++		req.height = surf->height;
++		req.pixel_format = surf->pixelFormat;
++		req.planes = surf->planeCount;
++		if (req.handle == 0xffffffffu) {
++			surf->release();
++			rgpu_out(args, &req, (uint32_t)sizeof(req));
++			return kIOReturnSuccess;
++		}
++		if (len == 0ull || md_len == 0ull) {
++			surf->release();
++			return kIOReturnBadArgument;
++		}
++		IOMemoryDescriptor *md = surf->memory;
++		md->retain();
++		if (md->prepare() != kIOReturnSuccess) {
++			md->release();
++			surf->release();
++			return kIOReturnNoMemory;
++		}
++		void *va = NULL;
++		if (OSDynamicCast(IOBufferMemoryDescriptor, md) != NULL || surf->wrapped) {
++			va = (void *)surf->kernelAddress();
++		}
++		uint32_t handle = 0u;
++		int err = EBADF;
++		IOLockLock(fLock);
++		owner = __atomic_load_n(&fOwner, __ATOMIC_ACQUIRE);
++		if (owner != 0ull) {
++			err = ddv_gpu_bo_import(owner, len, 0u, va, surf,
++			    rgpu_surface_import_pa, rgpu_surface_import_rel,
++			    &handle);
++		}
++		IOLockUnlock(fLock);
++		if (err != 0) {
++			md->complete();
++			md->release();
++			surf->release();
++			return rgpu_errno_to_ioret(err);
++		}
++		req.handle = handle;
++		rgpu_out(args, &req, (uint32_t)sizeof(req));
++		return kIOReturnSuccess;
++	}
+ 	default:
+ 		return kIOReturnUnsupported;
+ 	}
+@@ -676,8 +858,12 @@
+ 	if (svc != NULL && svc->init()) {
+ 		svc->setName("RedwoodGPU");
+ 		if (provider != NULL && svc->attach(provider)) {
+-			svc->registerService();
+-			IOLog("REDWOOD GPU: published RedwoodGPU service\n");
++			if (svc->start(provider)) {
++				IOLog("REDWOOD GPU: published RedwoodGPU service\n");
++			} else {
++				svc->detach(provider);
++				IOLog("REDWOOD GPU: start failed\n");
++			}
+ 		}
+ 	}
+ 	OSSafeReleaseNULL(svc);
