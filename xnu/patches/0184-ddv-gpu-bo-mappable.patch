@@ -1,0 +1,204 @@
+diff --git a/bsd/dev/ddv_gpu_core.c b/bsd/dev/ddv_gpu_core.c
+index 5b94b14..cde5a8a 100644
+--- a/bsd/dev/ddv_gpu_core.c
++++ b/bsd/dev/ddv_gpu_core.c
+@@ -22,6 +22,8 @@ extern int sweet_irq_register(uint32_t intid,
+ extern void sweet_irq_unregister(uint32_t intid);
+ extern int sweet_gic_enable_spi(uint32_t intid, uint32_t edge);
+ extern void sweet_gic_disable_spi(uint32_t intid);
++extern void *rgpu_bo_alloc_mappable(uint64_t size, void **md_out);
++extern void rgpu_bo_free_mappable(void *md);
+ 
+ #ifndef Z_WAITOK
+ #define Z_WAITOK                    0x0000
+@@ -94,6 +96,7 @@ struct ddv_bo {
+ 	uint32_t flags;
+ 	uint64_t owner;
+ 	void *va;
++	void *md;
+ 	uint64_t alloc_size;
+ 	uint64_t size;
+ 	uint64_t iova;
+@@ -669,7 +672,7 @@ ddv_gpu_bo_alloc(uint64_t owner, uint64_t size, uint32_t flags,
+     uint32_t *handle_out)
+ {
+ 	uint64_t alloc_sz, iova;
+-	void *va;
++	void *va, *md = NULL;
+ 	uint32_t i;
+ 	int err;
+ 
+@@ -681,12 +684,12 @@ ddv_gpu_bo_alloc(uint64_t owner, uint64_t size, uint32_t flags,
+ 	if (alloc_sz == 0ull || alloc_sz > DDV_GPU_MAX_BO_SIZE) {
+ 		return EINVAL;
+ 	}
+-	va = kalloc_data((vm_size_t)alloc_sz, Z_WAITOK);
+-	if (va == NULL) {
++	va = rgpu_bo_alloc_mappable(alloc_sz, &md);
++	if (va == NULL || md == NULL) {
+ 		return ENOMEM;
+ 	}
+ 	if (((uintptr_t)va & 0xfffull) != 0ull) {
+-		kfree_data(va, (vm_size_t)alloc_sz);
++		rgpu_bo_free_mappable(md);
+ 		return ENOMEM;
+ 	}
+ 	bzero(va, (size_t)alloc_sz);
+@@ -700,20 +703,20 @@ ddv_gpu_bo_alloc(uint64_t owner, uint64_t size, uint32_t flags,
+ 	}
+ 	if (i >= DDV_GPU_MAX_BOS) {
+ 		lck_mtx_unlock(&ddv_gpu_mtx);
+-		kfree_data(va, (vm_size_t)alloc_sz);
++		rgpu_bo_free_mappable(md);
+ 		return ENOSPC;
+ 	}
+ 	iova = ddv_iova_alloc_locked(alloc_sz);
+ 	if (iova == 0ull) {
+ 		lck_mtx_unlock(&ddv_gpu_mtx);
+-		kfree_data(va, (vm_size_t)alloc_sz);
++		rgpu_bo_free_mappable(md);
+ 		return ENOMEM;
+ 	}
+ 	err = ddv_smmu_map_gem_va(iova, (vm_offset_t)va, alloc_sz);
+ 	if (err != 0) {
+ 		ddv_iova_free_locked(iova, alloc_sz);
+ 		lck_mtx_unlock(&ddv_gpu_mtx);
+-		kfree_data(va, (vm_size_t)alloc_sz);
++		rgpu_bo_free_mappable(md);
+ 		return err;
+ 	}
+ 	g_bos[i].used = 1;
+@@ -724,6 +727,7 @@ ddv_gpu_bo_alloc(uint64_t owner, uint64_t size, uint32_t flags,
+ 	g_bos[i].flags = flags;
+ 	g_bos[i].owner = owner;
+ 	g_bos[i].va = va;
++	g_bos[i].md = md;
+ 	g_bos[i].alloc_size = alloc_sz;
+ 	g_bos[i].size = size;
+ 	g_bos[i].iova = iova;
+@@ -777,6 +781,27 @@ ddv_gpu_bo_get_kmap(uint64_t owner, uint32_t handle,
+ 	return 0;
+ }
+ 
++int
++ddv_gpu_bo_get_md(uint64_t owner, uint32_t handle, void **md_out,
++    uint64_t *size_out)
++{
++	struct ddv_bo *bo;
++
++	if (md_out == NULL || size_out == NULL) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&ddv_gpu_mtx);
++	bo = ddv_bo_find_locked(owner, handle);
++	if (bo == NULL) {
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		return ENOENT;
++	}
++	*md_out = bo->md;
++	*size_out = bo->alloc_size;
++	lck_mtx_unlock(&ddv_gpu_mtx);
++	return 0;
++}
++
+ static int
+ ddv_smmu_map_gem_import(uint64_t iova, uint64_t size,
+     void *import_ctx, ddv_gpu_import_pa_fn pa_fn)
+@@ -918,6 +943,8 @@ ddv_bo_free_locked(struct ddv_bo *bo,
+ 	if (bo->imported) {
+ 		*rel_fn_out = bo->import_rel;
+ 		*rel_ctx_out = bo->import_ctx;
++	} else if (bo->md != NULL) {
++		rgpu_bo_free_mappable(bo->md);
+ 	} else if (bo->va != NULL) {
+ 		kfree_data(bo->va, (vm_size_t)bo->alloc_size);
+ 	}
+diff --git a/bsd/dev/ddv_gpu_core.h b/bsd/dev/ddv_gpu_core.h
+index 139266b..3de5dcb 100644
+--- a/bsd/dev/ddv_gpu_core.h
++++ b/bsd/dev/ddv_gpu_core.h
+@@ -55,6 +55,8 @@ int ddv_gpu_bo_get_info(uint64_t owner, uint32_t handle,
+     struct ddv_gpu_bo_info *out);
+ int ddv_gpu_bo_get_kmap(uint64_t owner, uint32_t handle,
+     vm_offset_t *va_out, uint64_t *size_out);
++int ddv_gpu_bo_get_md(uint64_t owner, uint32_t handle, void **md_out,
++    uint64_t *size_out);
+ typedef int (*ddv_gpu_import_pa_fn)(void *ctx, uint64_t off, uint64_t *pa_out);
+ typedef void (*ddv_gpu_import_rel_fn)(void *ctx);
+ int ddv_gpu_bo_import(uint64_t owner, uint64_t size, uint32_t flags,
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index e976960..1af2747 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -417,6 +417,37 @@ public:
+ 	    OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
+ };
+ 
++extern "C" void *
++rgpu_bo_alloc_mappable(uint64_t size, void **md_out)
++{
++	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
++	    kernel_task, kIODirectionInOut, (vm_size_t)size);
++	if (md == NULL) {
++		return NULL;
++	}
++	if (md->prepare() != kIOReturnSuccess) {
++		md->release();
++		return NULL;
++	}
++	void *va = md->getBytesNoCopy();
++	if (va == NULL) {
++		md->complete();
++		md->release();
++		return NULL;
++	}
++	*md_out = md;
++	return va;
++}
++
++extern "C" void
++rgpu_bo_free_mappable(void *md)
++{
++	if (md != NULL) {
++		((IOMemoryDescriptor *)md)->complete();
++		((IOMemoryDescriptor *)md)->release();
++	}
++}
++
+ OSDefineMetaClassAndStructors(RedwoodGPU, IOService);
+ OSDefineMetaClassAndStructors(RedwoodGPUUserClient, IOUserClient);
+ 
+@@ -523,7 +554,6 @@ RedwoodGPUUserClient::clientMemoryForType(UInt32 type,
+     IOOptionBits *options, IOMemoryDescriptor **memory)
+ {
+ 	uint64_t owner = __atomic_load_n(&fOwner, __ATOMIC_ACQUIRE);
+-	vm_offset_t va = 0;
+ 	uint64_t sz = 0;
+ 
+ 	if (options == NULL || memory == NULL) {
+@@ -557,20 +587,17 @@ RedwoodGPUUserClient::clientMemoryForType(UInt32 type,
+ 		IOLockUnlock(fLock);
+ 		return kIOReturnSuccess;
+ 	}
+-	err = ddv_gpu_bo_get_kmap(owner, type, &va, &sz);
++	void *md_raw = NULL;
++	err = ddv_gpu_bo_get_md(owner, type, &md_raw, &sz);
+ 	IOLockUnlock(fLock);
+ 	if (err != 0) {
+ 		return rgpu_errno_to_ioret(err);
+ 	}
+-	if (va == 0 || sz == 0ull) {
++	if (md_raw == NULL || sz == 0ull) {
+ 		return kIOReturnInternalError;
+ 	}
+-	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
+-	    (mach_vm_address_t)va, (mach_vm_size_t)sz,
+-	    kIODirectionInOut, kernel_task);
+-	if (md == NULL) {
+-		return kIOReturnNoMemory;
+-	}
++	IOMemoryDescriptor *md = (IOMemoryDescriptor *)md_raw;
++	md->retain();
+ 	*options = kIOMapDefaultCache;
+ 	*memory = md;
+ 	return kIOReturnSuccess;
