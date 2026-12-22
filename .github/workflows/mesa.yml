@@ -35,12 +35,51 @@ jobs:
           echo "SDK=$SDK"
           ls -la "$SDK/System/Library/Frameworks/IOKit.framework" || true
           if [ ! -f "$SDK/System/Library/Frameworks/IOKit.framework/Headers/IOKitLib.h" ]; then
-            echo "::warning::IOKit/IOKitLib.h ontbreekt in iPhoneOS.sdk (check macOS SDK fallback)"
+            echo "::warning::IOKit/IOKitLib.h missing from iPhoneOS.sdk"
             ls -la "$SDK/System/Library/Frameworks/IOKit.framework/Headers" || true
           fi
-          which bison flex ninja python3 || true
+          which bison flex m4 ninja python3 || true
           bison --version | head -n 1 || true
           flex --version | head -n 1 || true
+          m4 --version | head -n 1 || true
+
+      - name: Cache GNU Bison 3.8.2
+        uses: actions/cache@v4
+        with:
+          path: ~/bison-3.8.2
+          key: macos-intel-bison-3.8.2
+
+      - name: Ensure GNU Bison 3.x
+        run: |
+          bison_ge3() {
+            [ -x "$1" ] || return 1
+            local maj
+            maj=$("$1" --version 2>/dev/null | awk 'NR==1{print $NF}' | cut -d. -f1)
+            [ "${maj:-0}" -ge 3 ] 2>/dev/null
+          }
+          BISON_BIN=""
+          for d in "$HOME/bison-3.8.2/bin" /usr/local/opt/bison/bin /opt/homebrew/opt/bison/bin; do
+            if bison_ge3 "$d/bison"; then
+              BISON_BIN="$d"
+              break
+            fi
+          done
+          if [ -z "$BISON_BIN" ]; then
+            BISON_PREFIX="$HOME/bison-3.8.2"
+            curl -fsSL --retry 3 https://ftpmirror.gnu.org/gnu/bison/bison-3.8.2.tar.xz -o /tmp/bison.tar.xz \
+              || curl -fsSL --retry 3 https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz -o /tmp/bison.tar.xz
+            tar -xf /tmp/bison.tar.xz -C /tmp
+            (
+              cd /tmp/bison-3.8.2
+              ./configure --prefix="$BISON_PREFIX" --disable-nls --disable-dependency-tracking
+              make -j"$(sysctl -n hw.ncpu)" MAKEINFO=true
+              make install MAKEINFO=true
+            )
+            BISON_BIN="$BISON_PREFIX/bin"
+          fi
+          "$BISON_BIN/bison" --version | head -n 1
+          echo "BISON_BIN_DIR=$BISON_BIN" >> "$GITHUB_ENV"
+          echo "$BISON_BIN" >> "$GITHUB_PATH"
 
       - name: Build libOSMesa.8.dylib (Mesa 25.0.7)
         env:
