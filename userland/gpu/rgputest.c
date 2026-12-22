@@ -6,7 +6,6 @@
 #include <unistd.h>
 
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
 #include <IOKit/IOKitLib.h>
 #include <CoreFoundation/CoreFoundation.h>
 
