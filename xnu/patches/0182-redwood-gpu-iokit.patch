@@ -1,0 +1,769 @@
+From: ddv-xnu <ddv@local>
+Subject: [PATCH] ddv-0182: RedwoodGPU IOKit IOService/IOUserClient bridge
+
+---
+diff --git a/bsd/dev/ddv_gpu_core.h b/bsd/dev/ddv_gpu_core.h
+--- a/bsd/dev/ddv_gpu_core.h
++++ b/bsd/dev/ddv_gpu_core.h
+@@ -53,6 +53,8 @@
+     uint32_t *handle_out);
+ int ddv_gpu_bo_get_info(uint64_t owner, uint32_t handle,
+     struct ddv_gpu_bo_info *out);
++int ddv_gpu_bo_get_kmap(uint64_t owner, uint32_t handle,
++    vm_offset_t *va_out, uint64_t *size_out);
+ int ddv_gpu_bo_close(uint64_t owner, uint32_t handle);
+ int ddv_gpu_bo_rw(uint64_t owner, uint32_t handle, uint64_t off,
+     void *buf, size_t len, int is_write);
+diff --git a/bsd/dev/ddv_gpu_core.c b/bsd/dev/ddv_gpu_core.c
+--- a/bsd/dev/ddv_gpu_core.c
++++ b/bsd/dev/ddv_gpu_core.c
+@@ -753,6 +753,27 @@
+ 	return 0;
+ }
+ 
++int
++ddv_gpu_bo_get_kmap(uint64_t owner, uint32_t handle,
++    vm_offset_t *va_out, uint64_t *size_out)
++{
++	struct ddv_bo *bo;
++
++	if (va_out == NULL || size_out == NULL) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&ddv_gpu_mtx);
++	bo = ddv_bo_find_locked(owner, handle);
++	if (bo == NULL) {
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		return ENOENT;
++	}
++	*va_out = (vm_offset_t)bo->va;
++	*size_out = bo->alloc_size;
++	lck_mtx_unlock(&ddv_gpu_mtx);
++	return 0;
++}
++
+ static void
+ ddv_bo_free_locked(struct ddv_bo *bo)
+ {
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -0,0 +1,686 @@
++/*
++ * RedwoodGPU: IOKit IOService + IOUserClient exposing ddv_gpu_core to
++ * userland/mesa/redwood-drm (Mesa 25.0.7 freedreno).
++ *
++ * Selectors match Linux DRM ioctl numbers (low byte):
++ *   0x09 GEM_CLOSE, 0x40 GET_PARAM, 0x42 GEM_NEW, 0x43 GEM_INFO,
++ *   0x44 GEM_CPU_PREP, 0x45 GEM_CPU_FINI, 0x46 GEM_SUBMIT,
++ *   0x47 WAIT_FENCE, 0x4a SUBMITQUEUE_NEW, 0x4b SUBMITQUEUE_CLOSE,
++ *   0x7e REDWOOD_GPU_SURFACE (returns kIOReturnUnsupported until IOSurface import lands).
++ *
++ * Buffer mapping (clientMemoryForType) keys off the GEM handle and uses
++ * kIOMapDefaultCache to match kalloc_data() + SMMU WBWA attributes without
++ * ARM64 cache-attribute aliasing; coherence rides on ddv_gpu_submit() clean
++ * and ddv_gpu_bo_cpu_prep() invalidate.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOReturn.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <kern/task.h>
++#include <pexpert/pexpert.h>
++#include <sys/errno.h>
++#include <stdint.h>
++#include <string.h>
++
++extern "C" {
++
++#define DDV_GPU_ID                  512u
++#define DDV_GPU_GMEM_BASE           0x00100000ull
++#define DDV_GPU_GMEM_SIZE           0x00044000ull
++#define DDV_GPU_HIGHEST_BANK_BIT    14u
++#define DDV_GPU_IOVA_BASE           0x40000000ull
++#define DDV_GPU_IOVA_SIZE           0x10000000ull
++#define DDV_GPU_MAX_SUBMIT_BOS      64u
++#define DDV_GPU_MAX_SUBMIT_CMDS     16u
++
++struct ddv_gpu_bo_info {
++	uint32_t handle;
++	uint32_t flags;
++	uint64_t size;
++	uint64_t iova;
++	uint64_t mmap_off;
++};
++
++struct ddv_gpu_submit_cmd {
++	uint32_t type;
++	uint32_t submit_idx;
++	uint32_t submit_offset;
++	uint32_t size;
++};
++
++struct ddv_gpu_submit_bo {
++	uint32_t flags;
++	uint32_t handle;
++	uint64_t presumed;
++};
++
++int ddv_gpu_core_ready(void);
++uint32_t ddv_gpu_core_chip_id(void);
++uint32_t ddv_gpu_core_faults(void);
++uint64_t ddv_gpu_core_timestamp_ns(void);
++
++int ddv_gpu_bo_alloc(uint64_t owner, uint64_t size, uint32_t flags,
++    uint32_t *handle_out);
++int ddv_gpu_bo_get_info(uint64_t owner, uint32_t handle,
++    struct ddv_gpu_bo_info *out);
++int ddv_gpu_bo_get_kmap(uint64_t owner, uint32_t handle,
++    vm_offset_t *va_out, uint64_t *size_out);
++int ddv_gpu_bo_close(uint64_t owner, uint32_t handle);
++int ddv_gpu_bo_cpu_prep(uint64_t owner, uint32_t handle, uint32_t op,
++    int64_t tv_sec, int64_t tv_nsec);
++int ddv_gpu_bo_cpu_fini(uint64_t owner, uint32_t handle);
++void ddv_gpu_owner_cleanup(uint64_t owner);
++
++int ddv_gpu_queue_new(uint64_t owner, uint32_t prio, uint32_t *id_out);
++int ddv_gpu_queue_close(uint64_t owner, uint32_t id);
++
++int ddv_gpu_submit(uint64_t owner, uint32_t queue_id,
++    struct ddv_gpu_submit_bo *bos, uint32_t nr_bos,
++    const struct ddv_gpu_submit_cmd *cmds, uint32_t nr_cmds,
++    uint32_t *fence_out);
++int ddv_gpu_wait_fence(uint32_t fence, int64_t tv_sec, int64_t tv_nsec);
++
++void redwood_gpu_init(IOService *provider);
++
++} /* extern "C" */
++
++#define RGPU_SEL_GEM_CLOSE              0x09u
++#define RGPU_SEL_MSM_GET_PARAM          0x40u
++#define RGPU_SEL_MSM_GEM_NEW            0x42u
++#define RGPU_SEL_MSM_GEM_INFO           0x43u
++#define RGPU_SEL_MSM_GEM_CPU_PREP       0x44u
++#define RGPU_SEL_MSM_GEM_CPU_FINI       0x45u
++#define RGPU_SEL_MSM_GEM_SUBMIT         0x46u
++#define RGPU_SEL_MSM_WAIT_FENCE         0x47u
++#define RGPU_SEL_MSM_SUBMITQUEUE_NEW    0x4au
++#define RGPU_SEL_MSM_SUBMITQUEUE_CLOSE  0x4bu
++#define RGPU_SEL_SURFACE                0x7eu
++
++#define MSM_PARAM_GPU_ID                0x01u
++#define MSM_PARAM_GMEM_SIZE             0x02u
++#define MSM_PARAM_CHIP_ID               0x03u
++#define MSM_PARAM_MAX_FREQ              0x04u
++#define MSM_PARAM_TIMESTAMP             0x05u
++#define MSM_PARAM_GMEM_BASE             0x06u
++#define MSM_PARAM_PRIORITIES            0x07u
++#define MSM_PARAM_PP_PGTABLE            0x08u
++#define MSM_PARAM_FAULTS                0x09u
++#define MSM_PARAM_VA_START              0x0eu
++#define MSM_PARAM_VA_SIZE               0x0fu
++#define MSM_PARAM_HIGHEST_BANK_BIT      0x10u
++
++#define MSM_INFO_GET_OFFSET             0x00u
++#define MSM_INFO_GET_IOVA               0x01u
++#define MSM_INFO_SET_NAME               0x03u
++#define MSM_INFO_GET_FLAGS              0x05u
++
++struct rgpu_drm_gem_close {
++	uint32_t handle;
++	uint32_t pad;
++};
++
++struct rgpu_drm_msm_timespec {
++	int64_t tv_sec;
++	int64_t tv_nsec;
++};
++
++struct rgpu_drm_msm_param {
++	uint32_t pipe;
++	uint32_t param;
++	uint64_t value;
++	uint32_t len;
++	uint32_t pad;
++};
++
++struct rgpu_drm_msm_gem_new {
++	uint64_t size;
++	uint32_t flags;
++	uint32_t handle;
++};
++
++struct rgpu_drm_msm_gem_info {
++	uint32_t handle;
++	uint32_t info;
++	uint64_t value;
++	uint32_t len;
++	uint32_t pad;
++};
++
++struct rgpu_drm_msm_gem_cpu_prep {
++	uint32_t handle;
++	uint32_t op;
++	struct rgpu_drm_msm_timespec timeout;
++};
++
++struct rgpu_drm_msm_gem_cpu_fini {
++	uint32_t handle;
++};
++
++struct rgpu_drm_msm_gem_submit_cmd {
++	uint32_t type;
++	uint32_t submit_idx;
++	uint32_t submit_offset;
++	uint32_t size;
++	uint32_t pad;
++	uint32_t nr_relocs;
++	union {
++		uint64_t relocs;
++		uint64_t iova;
++	};
++};
++
++struct rgpu_drm_msm_gem_submit_bo {
++	uint32_t flags;
++	uint32_t handle;
++	uint64_t presumed;
++};
++
++struct rgpu_drm_msm_gem_submit {
++	uint32_t flags;
++	uint32_t fence;
++	uint32_t nr_bos;
++	uint32_t nr_cmds;
++	uint64_t bos;
++	uint64_t cmds;
++	int32_t fence_fd;
++	uint32_t queueid;
++	uint64_t in_syncobjs;
++	uint64_t out_syncobjs;
++	uint32_t nr_in_syncobjs;
++	uint32_t nr_out_syncobjs;
++	uint32_t syncobj_stride;
++	uint32_t pad;
++};
++
++struct rgpu_drm_msm_wait_fence {
++	uint32_t fence;
++	uint32_t flags;
++	struct rgpu_drm_msm_timespec timeout;
++	uint32_t queueid;
++};
++
++struct rgpu_drm_msm_submitqueue {
++	uint32_t flags;
++	uint32_t prio;
++	uint32_t id;
++};
++
++struct rgpu_surface_req {
++	uint32_t surface;
++	uint32_t handle;
++	uint64_t size;
++	uint32_t offset;
++	uint32_t row_bytes;
++	uint32_t width;
++	uint32_t height;
++	uint32_t pixel_format;
++	uint32_t planes;
++};
++
++static_assert(sizeof(struct rgpu_drm_gem_close) == 8, "gem_close size");
++static_assert(sizeof(struct rgpu_drm_msm_param) == 24, "param size");
++static_assert(sizeof(struct rgpu_drm_msm_gem_new) == 16, "gem_new size");
++static_assert(sizeof(struct rgpu_drm_msm_gem_info) == 24, "gem_info size");
++static_assert(sizeof(struct rgpu_drm_msm_gem_cpu_prep) == 24, "cpu_prep size");
++static_assert(sizeof(struct rgpu_drm_msm_gem_cpu_fini) == 4, "cpu_fini size");
++static_assert(sizeof(struct rgpu_drm_msm_gem_submit_cmd) == 32, "submit_cmd size");
++static_assert(sizeof(struct rgpu_drm_msm_gem_submit_bo) == 16, "submit_bo size");
++static_assert(sizeof(struct rgpu_drm_msm_gem_submit) == 72, "gem_submit size");
++static_assert(sizeof(struct rgpu_drm_msm_wait_fence) == 32, "wait_fence size");
++static_assert(sizeof(struct rgpu_drm_msm_submitqueue) == 12, "submitqueue size");
++static_assert(sizeof(struct rgpu_surface_req) == 40, "redwood_surface size");
++
++static uint64_t gNextOwner = 1ull;
++
++static uint64_t
++rgpu_alloc_owner(void)
++{
++	uint64_t seq = __atomic_fetch_add(&gNextOwner, 1ull, __ATOMIC_RELAXED);
++	uint32_t lo = (uint32_t)(seq & 0xffffffffu);
++	if (lo == 0u) {
++		lo = 1u;
++	}
++	/* Upper bit separates IOKit owners from ddv_gpu_cdev.c owners. */
++	return (1ull << 32) | (uint64_t)lo;
++}
++
++static IOReturn
++rgpu_errno_to_ioret(int err)
++{
++	switch (err) {
++	case 0:         return kIOReturnSuccess;
++	case ENOMEM:    return kIOReturnNoMemory;
++	case EINVAL:    return kIOReturnBadArgument;
++	case ETIMEDOUT: return kIOReturnTimeout;
++	case EBUSY:     return kIOReturnBusy;
++	case ENOENT:    return kIOReturnNotFound;
++	case ENOSYS:    return kIOReturnUnsupported;
++	default:        return kIOReturnError;
++	}
++}
++
++static inline bool
++rgpu_in(const IOExternalMethodArguments *args, void *buf, uint32_t len)
++{
++	if (args == NULL || args->structureInput == NULL ||
++	    args->structureInputSize < len) {
++		return false;
++	}
++	memcpy(buf, args->structureInput, len);
++	return true;
++}
++
++static inline void
++rgpu_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
++{
++	if (args != NULL && args->structureOutput != NULL &&
++	    args->structureOutputSize >= len) {
++		memcpy(args->structureOutput, buf, len);
++		args->structureOutputSize = len;
++	}
++}
++
++static int
++rgpu_copy_user(task_t task, uint64_t uaddr, void *kbuf, size_t len, bool is_write)
++{
++	if (len == 0) {
++		return 0;
++	}
++	if (task == NULL || uaddr == 0) {
++		return EFAULT;
++	}
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
++	    (mach_vm_address_t)uaddr, (mach_vm_size_t)len,
++	    is_write ? kIODirectionIn : kIODirectionOut, task);
++	if (md == NULL) {
++		return ENOMEM;
++	}
++	if (md->prepare() != kIOReturnSuccess) {
++		md->release();
++		return EFAULT;
++	}
++	IOByteCount n = is_write ?
++	    md->writeBytes(0, kbuf, len) : md->readBytes(0, kbuf, len);
++	md->complete();
++	md->release();
++	return (n == len) ? 0 : EFAULT;
++}
++
++class RedwoodGPU : public IOService {
++	OSDeclareDefaultStructors(RedwoodGPU);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn newUserClient(task_t owningTask, void *securityID,
++	    UInt32 type, OSDictionary *properties,
++	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++};
++
++class RedwoodGPUUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(RedwoodGPUUserClient);
++
++private:
++	task_t   fTask;
++	uint64_t fOwner;
++
++public:
++	bool initWithTask(task_t owningTask, void *securityID,
++	    UInt32 type, OSDictionary *properties) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
++	    IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector,
++	    IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch,
++	    OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(RedwoodGPU, IOService);
++OSDefineMetaClassAndStructors(RedwoodGPUUserClient, IOUserClient);
++
++bool
++RedwoodGPU::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	IOLog("REDWOOD GPU: started (Adreno 512 IOKit bridge)\n");
++	return true;
++}
++
++IOReturn
++RedwoodGPU::newUserClient(task_t owningTask, void *securityID,
++    UInt32 type, OSDictionary *properties, IOUserClient **handler)
++{
++	if (handler == NULL) {
++		return kIOReturnBadArgument;
++	}
++	*handler = NULL;
++	if (!ddv_gpu_core_ready()) {
++		return kIOReturnNotReady;
++	}
++	RedwoodGPUUserClient *uc = OSTypeAlloc(RedwoodGPUUserClient);
++	if (uc == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (!uc->initWithTask(owningTask, securityID, type, properties)) {
++		OSSafeReleaseNULL(uc);
++		return kIOReturnError;
++	}
++	if (!uc->attach(this)) {
++		OSSafeReleaseNULL(uc);
++		return kIOReturnError;
++	}
++	if (!uc->start(this)) {
++		uc->detach(this);
++		OSSafeReleaseNULL(uc);
++		return kIOReturnError;
++	}
++	*handler = uc;
++	return kIOReturnSuccess;
++}
++
++bool
++RedwoodGPUUserClient::initWithTask(task_t owningTask, void *securityID,
++    UInt32 type, OSDictionary *properties)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) {
++		return false;
++	}
++	fTask = owningTask;
++	fOwner = rgpu_alloc_owner();
++	return true;
++}
++
++bool
++RedwoodGPUUserClient::start(IOService *provider)
++{
++	return IOUserClient::start(provider);
++}
++
++IOReturn
++RedwoodGPUUserClient::clientClose(void)
++{
++	uint64_t owner = __atomic_exchange_n(&fOwner, 0ull, __ATOMIC_ACQ_REL);
++	if (owner != 0ull) {
++		ddv_gpu_owner_cleanup(owner);
++	}
++	terminate();
++	return kIOReturnSuccess;
++}
++
++void
++RedwoodGPUUserClient::free(void)
++{
++	uint64_t owner = __atomic_exchange_n(&fOwner, 0ull, __ATOMIC_ACQ_REL);
++	if (owner != 0ull) {
++		ddv_gpu_owner_cleanup(owner);
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++RedwoodGPUUserClient::clientMemoryForType(UInt32 type,
++    IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++	uint64_t owner = __atomic_load_n(&fOwner, __ATOMIC_ACQUIRE);
++	vm_offset_t va = 0;
++	uint64_t sz = 0;
++
++	if (options == NULL || memory == NULL) {
++		return kIOReturnBadArgument;
++	}
++	*memory = NULL;
++	if (owner == 0ull || type == 0u) {
++		return kIOReturnBadArgument;
++	}
++	int err = ddv_gpu_bo_get_kmap(owner, type, &va, &sz);
++	if (err != 0) {
++		return rgpu_errno_to_ioret(err);
++	}
++	if (va == 0 || sz == 0ull) {
++		return kIOReturnInternalError;
++	}
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
++	    (mach_vm_address_t)va, (mach_vm_size_t)sz,
++	    kIODirectionInOut, kernel_task);
++	if (md == NULL) {
++		return kIOReturnNoMemory;
++	}
++	*options = kIOMapDefaultCache;
++	*memory = md;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++RedwoodGPUUserClient::externalMethod(uint32_t selector,
++    IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch,
++    __unused OSObject *target, __unused void *reference)
++{
++	uint64_t owner = __atomic_load_n(&fOwner, __ATOMIC_ACQUIRE);
++	if (owner == 0ull) {
++		return kIOReturnNotOpen;
++	}
++	if (!ddv_gpu_core_ready()) {
++		return kIOReturnNotReady;
++	}
++
++	switch (selector) {
++	case RGPU_SEL_MSM_GET_PARAM: {
++		struct rgpu_drm_msm_param p;
++		if (!rgpu_in(args, &p, (uint32_t)sizeof(p))) {
++			return kIOReturnBadArgument;
++		}
++		switch (p.param) {
++		case MSM_PARAM_GPU_ID:           p.value = DDV_GPU_ID; break;
++		case MSM_PARAM_GMEM_SIZE:        p.value = DDV_GPU_GMEM_SIZE; break;
++		case MSM_PARAM_CHIP_ID:          p.value = ddv_gpu_core_chip_id(); break;
++		case MSM_PARAM_MAX_FREQ:         p.value = 647000000ull; break;
++		case MSM_PARAM_TIMESTAMP:        p.value = ddv_gpu_core_timestamp_ns(); break;
++		case MSM_PARAM_GMEM_BASE:        p.value = DDV_GPU_GMEM_BASE; break;
++		case MSM_PARAM_PRIORITIES:       p.value = 1ull; break;
++		case MSM_PARAM_PP_PGTABLE:       p.value = 0ull; break;
++		case MSM_PARAM_FAULTS:           p.value = ddv_gpu_core_faults(); break;
++		case MSM_PARAM_VA_START:         p.value = DDV_GPU_IOVA_BASE; break;
++		case MSM_PARAM_VA_SIZE:          p.value = DDV_GPU_IOVA_SIZE; break;
++		case MSM_PARAM_HIGHEST_BANK_BIT: p.value = DDV_GPU_HIGHEST_BANK_BIT; break;
++		default: return kIOReturnBadArgument;
++		}
++		rgpu_out(args, &p, (uint32_t)sizeof(p));
++		return kIOReturnSuccess;
++	}
++	case RGPU_SEL_MSM_GEM_NEW: {
++		struct rgpu_drm_msm_gem_new a;
++		if (!rgpu_in(args, &a, (uint32_t)sizeof(a))) {
++			return kIOReturnBadArgument;
++		}
++		int err = ddv_gpu_bo_alloc(owner, a.size, a.flags, &a.handle);
++		if (err != 0) {
++			return rgpu_errno_to_ioret(err);
++		}
++		rgpu_out(args, &a, (uint32_t)sizeof(a));
++		return kIOReturnSuccess;
++	}
++	case RGPU_SEL_MSM_GEM_INFO: {
++		struct rgpu_drm_msm_gem_info a;
++		struct ddv_gpu_bo_info info;
++		if (!rgpu_in(args, &a, (uint32_t)sizeof(a))) {
++			return kIOReturnBadArgument;
++		}
++		if (a.info == MSM_INFO_SET_NAME) {
++			rgpu_out(args, &a, (uint32_t)sizeof(a));
++			return kIOReturnSuccess;
++		}
++		int err = ddv_gpu_bo_get_info(owner, a.handle, &info);
++		if (err != 0) {
++			return rgpu_errno_to_ioret(err);
++		}
++		switch (a.info) {
++		case MSM_INFO_GET_OFFSET: a.value = info.mmap_off; break;
++		case MSM_INFO_GET_IOVA:   a.value = info.iova; break;
++		case MSM_INFO_GET_FLAGS:  a.value = info.flags; break;
++		default: return kIOReturnBadArgument;
++		}
++		rgpu_out(args, &a, (uint32_t)sizeof(a));
++		return kIOReturnSuccess;
++	}
++	case RGPU_SEL_MSM_GEM_CPU_PREP: {
++		struct rgpu_drm_msm_gem_cpu_prep a;
++		if (!rgpu_in(args, &a, (uint32_t)sizeof(a))) {
++			return kIOReturnBadArgument;
++		}
++		int err = ddv_gpu_bo_cpu_prep(owner, a.handle, a.op,
++		    a.timeout.tv_sec, a.timeout.tv_nsec);
++		if (err != 0) {
++			return rgpu_errno_to_ioret(err);
++		}
++		rgpu_out(args, &a, (uint32_t)sizeof(a));
++		return kIOReturnSuccess;
++	}
++	case RGPU_SEL_MSM_GEM_CPU_FINI: {
++		struct rgpu_drm_msm_gem_cpu_fini a;
++		if (!rgpu_in(args, &a, (uint32_t)sizeof(a))) {
++			return kIOReturnBadArgument;
++		}
++		int err = ddv_gpu_bo_cpu_fini(owner, a.handle);
++		if (err != 0) {
++			return rgpu_errno_to_ioret(err);
++		}
++		rgpu_out(args, &a, (uint32_t)sizeof(a));
++		return kIOReturnSuccess;
++	}
++	case RGPU_SEL_GEM_CLOSE: {
++		struct rgpu_drm_gem_close a;
++		if (!rgpu_in(args, &a, (uint32_t)sizeof(a))) {
++			return kIOReturnBadArgument;
++		}
++		int err = ddv_gpu_bo_close(owner, a.handle);
++		if (err != 0) {
++			return rgpu_errno_to_ioret(err);
++		}
++		rgpu_out(args, &a, (uint32_t)sizeof(a));
++		return kIOReturnSuccess;
++	}
++	case RGPU_SEL_MSM_SUBMITQUEUE_NEW: {
++		struct rgpu_drm_msm_submitqueue a;
++		if (!rgpu_in(args, &a, (uint32_t)sizeof(a))) {
++			return kIOReturnBadArgument;
++		}
++		int err = ddv_gpu_queue_new(owner, a.prio, &a.id);
++		if (err != 0) {
++			return rgpu_errno_to_ioret(err);
++		}
++		rgpu_out(args, &a, (uint32_t)sizeof(a));
++		return kIOReturnSuccess;
++	}
++	case RGPU_SEL_MSM_SUBMITQUEUE_CLOSE: {
++		uint32_t id = 0u;
++		if (!rgpu_in(args, &id, (uint32_t)sizeof(id))) {
++			return kIOReturnBadArgument;
++		}
++		int err = ddv_gpu_queue_close(owner, id);
++		if (err != 0) {
++			return rgpu_errno_to_ioret(err);
++		}
++		rgpu_out(args, &id, (uint32_t)sizeof(id));
++		return kIOReturnSuccess;
++	}
++	case RGPU_SEL_MSM_GEM_SUBMIT: {
++		struct rgpu_drm_msm_gem_submit s;
++		struct rgpu_drm_msm_gem_submit_bo ubos[DDV_GPU_MAX_SUBMIT_BOS];
++		struct rgpu_drm_msm_gem_submit_cmd ucmds[DDV_GPU_MAX_SUBMIT_CMDS];
++		struct ddv_gpu_submit_bo kbos[DDV_GPU_MAX_SUBMIT_BOS];
++		struct ddv_gpu_submit_cmd kcmds[DDV_GPU_MAX_SUBMIT_CMDS];
++		uint32_t i, fence = 0u;
++
++		if (!rgpu_in(args, &s, (uint32_t)sizeof(s))) {
++			return kIOReturnBadArgument;
++		}
++		if (s.nr_bos == 0u || s.nr_bos > DDV_GPU_MAX_SUBMIT_BOS ||
++		    s.nr_cmds == 0u || s.nr_cmds > DDV_GPU_MAX_SUBMIT_CMDS) {
++			return kIOReturnBadArgument;
++		}
++		int err = rgpu_copy_user(fTask, s.bos, ubos,
++		    (size_t)s.nr_bos * sizeof(ubos[0]), false);
++		if (err != 0) {
++			return rgpu_errno_to_ioret(err);
++		}
++		err = rgpu_copy_user(fTask, s.cmds, ucmds,
++		    (size_t)s.nr_cmds * sizeof(ucmds[0]), false);
++		if (err != 0) {
++			return rgpu_errno_to_ioret(err);
++		}
++		for (i = 0u; i < s.nr_bos; i++) {
++			kbos[i].flags = ubos[i].flags;
++			kbos[i].handle = ubos[i].handle;
++			kbos[i].presumed = ubos[i].presumed;
++		}
++		for (i = 0u; i < s.nr_cmds; i++) {
++			kcmds[i].type = ucmds[i].type;
++			kcmds[i].submit_idx = ucmds[i].submit_idx;
++			kcmds[i].submit_offset = ucmds[i].submit_offset;
++			kcmds[i].size = ucmds[i].size;
++		}
++		err = ddv_gpu_submit(owner, s.queueid, kbos, s.nr_bos,
++		    kcmds, s.nr_cmds, &fence);
++		if (err != 0) {
++			return rgpu_errno_to_ioret(err);
++		}
++		for (i = 0u; i < s.nr_bos; i++) {
++			ubos[i].presumed = kbos[i].presumed;
++		}
++		(void)rgpu_copy_user(fTask, s.bos, ubos,
++		    (size_t)s.nr_bos * sizeof(ubos[0]), true);
++		s.fence = fence;
++		s.fence_fd = -1;
++		rgpu_out(args, &s, (uint32_t)sizeof(s));
++		return kIOReturnSuccess;
++	}
++	case RGPU_SEL_MSM_WAIT_FENCE: {
++		struct rgpu_drm_msm_wait_fence a;
++		if (!rgpu_in(args, &a, (uint32_t)sizeof(a))) {
++			return kIOReturnBadArgument;
++		}
++		int err = ddv_gpu_wait_fence(a.fence,
++		    a.timeout.tv_sec, a.timeout.tv_nsec);
++		if (err != 0) {
++			return rgpu_errno_to_ioret(err);
++		}
++		rgpu_out(args, &a, (uint32_t)sizeof(a));
++		return kIOReturnSuccess;
++	}
++	case RGPU_SEL_SURFACE:
++		return kIOReturnUnsupported;
++	default:
++		return kIOReturnUnsupported;
++	}
++}
++
++void
++redwood_gpu_init(IOService *provider)
++{
++	uint32_t ddvgpu = 0u;
++	(void)PE_parse_boot_argn("ddvgpu", &ddvgpu, sizeof(ddvgpu));
++	if (ddvgpu == 0u) {
++		return;
++	}
++	RedwoodGPU *svc = OSTypeAlloc(RedwoodGPU);
++	if (svc != NULL && svc->init()) {
++		svc->setName("RedwoodGPU");
++		if (provider != NULL && svc->attach(provider)) {
++			svc->registerService();
++			IOLog("REDWOOD GPU: published RedwoodGPU service\n");
++		}
++	}
++	OSSafeReleaseNULL(svc);
++}
++
++#endif /* SWEET */
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -12,6 +12,7 @@
+ iokit/Kernel/arm/SweetCPU.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/TopazModem.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/SweetBusy.cpp                                   optional iokitcpp
++iokit/Kernel/arm/RedwoodGPU.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/SweetEntitlements.cpp                           optional iokitcpp
+ iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -42,5 +42,6 @@
+ extern "C" void topaz_modem_init(void);
+ extern "C" void sweet_busy_init(void);              /* iokit/Kernel/arm/SweetBusy.cpp (boot-arg sweetbusy=N) */             /* iokit/Kernel/arm/TopazModem.cpp (boot-arg modem=1) */
+ extern "C" int sweet_console_copy_dirty(void *dst);
++extern "C" void redwood_gpu_init(IOService *provider);
+ 
+ /*
+@@ -268,7 +269,8 @@
+ 		return false;
+ 	}
+ 	topaz_modem_init();
+ 	sweet_busy_init();
++	redwood_gpu_init(this);
+ 	PE_current_console(&video);
+ 	fPhys = video.v_baseAddr;
+ 	fWidth = (uint32_t)video.v_width;
