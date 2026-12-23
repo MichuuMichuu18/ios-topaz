@@ -1,0 +1,13 @@
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 7bfa5d8..a20ab55 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -423,7 +423,7 @@ extern "C" void *
+ rgpu_bo_alloc_mappable(uint64_t size, void **md_out)
+ {
+ 	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
+-	    kernel_task, kIODirectionInOut, (vm_size_t)size);
++	    kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, (vm_size_t)size);
+ 	if (md == NULL) {
+ 		return NULL;
+ 	}
