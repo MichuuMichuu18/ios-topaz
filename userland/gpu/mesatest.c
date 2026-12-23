@@ -1,3 +1,9 @@
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <IOSurface/IOSurfaceRef.h>
+#include <mach/mach.h>
+
+#include <ctype.h>
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,8 +30,28 @@
 #define GL_COLOR_ATTACHMENT0         0x8ce0u
 #define GL_FRAMEBUFFER_COMPLETE      0x8cd5u
 
+#define RGPU_SEL_SURFACE             0x7eu
+#define RGPU_SURFACE_DESCRIBE        0xffffffffu
+#define PIXFMT_BGRA                  0x42475241u
+
 #define FB_W 64
 #define FB_H 64
+#define SURF_W 128
+#define SURF_H 128
+#define SURF_BPR 512
+
+struct rgpu_surface_req {
+	uint32_t surface;
+	uint32_t handle;
+	uint64_t size;
+	uint32_t offset;
+	uint32_t row_bytes;
+	uint32_t width;
+	uint32_t height;
+	uint32_t pixel_format;
+	uint32_t planes;
+};
+_Static_assert(sizeof(struct rgpu_surface_req) == 40, "rgpu_surface_req size");
 
 typedef struct osmesa_context *OSMesaContext;
 typedef OSMesaContext (*pfn_OSMesaCreateContextAttribs)(const int *, OSMesaContext);
@@ -70,10 +96,180 @@ load_sym(void *lib, pfn_OSMesaGetProcAddress gpa, const char *name)
 	memcpy(&(dst), &_sym, sizeof(dst)); \
 } while (0)
 
+static void
+fmt_fourcc(uint32_t f, char out[5])
+{
+	for (int i = 0; i < 4; i++) {
+		unsigned char c = (unsigned char)((f >> (24 - i * 8)) & 0xffu);
+		out[i] = isprint(c) ? (char)c : '?';
+	}
+	out[4] = '\0';
+}
+
+static void
+rgpu_probe_surface(uint32_t sid, uint32_t *w_out, uint32_t *h_out)
+{
+	io_service_t svc = IOServiceGetMatchingService(
+	    kIOMainPortDefault, IOServiceMatching("RedwoodGPU"));
+	if (svc == MACH_PORT_NULL) {
+		printf("mesatest: rgpu_probe(%u) RedwoodGPU service not found\n", sid);
+		fflush(stdout);
+		return;
+	}
+	io_connect_t conn = MACH_PORT_NULL;
+	kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
+	IOObjectRelease(svc);
+	if (kr != KERN_SUCCESS || conn == MACH_PORT_NULL) {
+		printf("mesatest: rgpu_probe(%u) IOServiceOpen failed kr=0x%x\n", sid, kr);
+		fflush(stdout);
+		return;
+	}
+
+	struct rgpu_surface_req req;
+	size_t out_sz = sizeof(req);
+	memset(&req, 0, sizeof(req));
+	req.surface = sid;
+	req.handle = RGPU_SURFACE_DESCRIBE;
+	kr = IOConnectCallStructMethod(conn, RGPU_SEL_SURFACE, &req, sizeof(req), &req, &out_sz);
+	char cc[5];
+	fmt_fourcc(req.pixel_format, cc);
+	printf("mesatest: rgpu_probe(%u) describe kr=0x%x %ux%u bpr=%u off=%u size=0x%llx fmt=0x%08x('%s') planes=%u\n",
+	    sid, kr, req.width, req.height, req.row_bytes, req.offset,
+	    (unsigned long long)req.size, req.pixel_format, cc, req.planes);
+	if (kr == KERN_SUCCESS && w_out && h_out) {
+		*w_out = req.width;
+		*h_out = req.height;
+	}
+
+	memset(&req, 0, sizeof(req));
+	req.surface = sid;
+	req.handle = 0;
+	out_sz = sizeof(req);
+	kr = IOConnectCallStructMethod(conn, RGPU_SEL_SURFACE, &req, sizeof(req), &req, &out_sz);
+	printf("mesatest: rgpu_probe(%u) import kr=0x%x handle=%u\n", sid, kr, req.handle);
+	fflush(stdout);
+
+	IOServiceClose(conn);
+}
+
+static IOSurfaceRef
+create_aligned_bgra_surface(int32_t w, int32_t h, int32_t bpr)
+{
+	int32_t bpe = 4;
+	int32_t pf = (int32_t)PIXFMT_BGRA;
+	CFMutableDictionaryRef d = CFDictionaryCreateMutable(
+	    kCFAllocatorDefault, 5, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	if (!d) {
+		return NULL;
+	}
+	CFNumberRef nw = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &w);
+	CFNumberRef nh = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &h);
+	CFNumberRef nbpe = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bpe);
+	CFNumberRef nbpr = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bpr);
+	CFNumberRef npf = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pf);
+	CFDictionarySetValue(d, kIOSurfaceWidth, nw);
+	CFDictionarySetValue(d, kIOSurfaceHeight, nh);
+	CFDictionarySetValue(d, kIOSurfaceBytesPerElement, nbpe);
+	CFDictionarySetValue(d, kIOSurfaceBytesPerRow, nbpr);
+	CFDictionarySetValue(d, kIOSurfacePixelFormat, npf);
+	IOSurfaceRef surf = IOSurfaceCreate(d);
+	CFRelease(npf);
+	CFRelease(nbpr);
+	CFRelease(nbpe);
+	CFRelease(nh);
+	CFRelease(nw);
+	CFRelease(d);
+	return surf;
+}
+
+static int
+test_surface(const char *tag, uint32_t sid, IOSurfaceRef backing,
+    pfn_glEGLImageTargetTexture2DOES img_target,
+    pfn_glGenTextures gl_gen_textures, pfn_glBindTexture gl_bind_texture,
+    pfn_glDeleteTextures gl_delete_textures, pfn_glGenFramebuffers gl_gen_fbs,
+    pfn_glBindFramebuffer gl_bind_fb, pfn_glFramebufferTexture2D gl_fb_tex2d,
+    pfn_glCheckFramebufferStatus gl_check_fb, pfn_glDeleteFramebuffers gl_delete_fbs,
+    pfn_glViewport gl_viewport, pfn_glClearColor gl_clear_color, pfn_glClear gl_clear,
+    pfn_glFinish gl_finish, pfn_glReadPixels gl_read_pixels, pfn_glGetError gl_get_error)
+{
+	uint32_t sw = 0, sh = 0;
+	rgpu_probe_surface(sid, &sw, &sh);
+
+	while (gl_get_error() != 0) {
+	}
+	unsigned tex = 0, fb = 0;
+	gl_gen_textures(1, &tex);
+	gl_bind_texture(GL_TEXTURE_2D, tex);
+	img_target(GL_TEXTURE_2D, (void *)(uintptr_t)sid);
+	unsigned ierr = gl_get_error();
+	if (ierr != 0) {
+		printf("mesatest: surface_import(%s:%u) bind FAIL err=0x%x\n", tag, sid, ierr);
+		fflush(stdout);
+		gl_bind_texture(GL_TEXTURE_2D, 0);
+		gl_delete_textures(1, &tex);
+		return 0;
+	}
+
+	gl_gen_fbs(1, &fb);
+	gl_bind_fb(GL_FRAMEBUFFER, fb);
+	gl_fb_tex2d(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+	unsigned ferr = gl_get_error();
+	unsigned st = gl_check_fb(GL_FRAMEBUFFER);
+	unsigned char spx[4] = { 0, 0, 0, 0 };
+	unsigned rerr = 0;
+	int ok = 0;
+	int cpu_ok = -1;
+
+	if (st == GL_FRAMEBUFFER_COMPLETE) {
+		if (backing != NULL && sw > 0 && sh > 0) {
+			gl_viewport(0, 0, (int)sw, (int)sh);
+			gl_clear_color(0.25f, 0.50f, 0.75f, 1.0f);
+			gl_clear(GL_COLOR_BUFFER_BIT);
+			gl_finish();
+		}
+		gl_read_pixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, spx);
+		rerr = gl_get_error();
+		ok = (ferr == 0 && rerr == 0);
+		if (backing != NULL) {
+			ok = ok &&
+			    abs((int)spx[0] - 64) <= 2 &&
+			    abs((int)spx[1] - 128) <= 2 &&
+			    abs((int)spx[2] - 191) <= 2 &&
+			    abs((int)spx[3] - 255) <= 2;
+			uint32_t seed = 0;
+			if (IOSurfaceLock(backing, kIOSurfaceLockReadOnly, &seed) == KERN_SUCCESS) {
+				const unsigned char *p = (const unsigned char *)IOSurfaceGetBaseAddress(backing);
+				if (p != NULL) {
+					cpu_ok = (abs((int)p[0] - 191) <= 2 &&
+					          abs((int)p[1] - 128) <= 2 &&
+					          abs((int)p[2] - 64) <= 2 &&
+					          abs((int)p[3] - 255) <= 2);
+					printf("mesatest: surface_import(%s:%u) cpu_bgra=(%u,%u,%u,%u) %s\n",
+					    tag, sid, p[0], p[1], p[2], p[3], cpu_ok ? "PASS" : "FAIL");
+				}
+				IOSurfaceUnlock(backing, kIOSurfaceLockReadOnly, &seed);
+			}
+			ok = ok && (cpu_ok == 1);
+		}
+	}
+
+	printf("mesatest: surface_import(%s:%u) fberr=0x%x fbo=0x%x readerr=0x%x px=(%u,%u,%u,%u) %s\n",
+	    tag, sid, ferr, st, rerr, spx[0], spx[1], spx[2], spx[3], ok ? "PASS" : "FAIL");
+	fflush(stdout);
+
+	gl_bind_fb(GL_FRAMEBUFFER, 0);
+	gl_delete_fbs(1, &fb);
+	gl_bind_texture(GL_TEXTURE_2D, 0);
+	gl_delete_textures(1, &tex);
+	gl_viewport(0, 0, FB_W, FB_H);
+	return ok;
+}
+
 int
 main(int argc, char **argv)
 {
 	const char *lib_path = getenv("MESA_LIB");
+	uint32_t extra_sid = 0;
 	if (lib_path == NULL || lib_path[0] == '\0') {
 		lib_path = "/topaz/lib/libOSMesa.8.dylib";
 	}
@@ -82,6 +278,8 @@ main(int argc, char **argv)
 			setenv("OSMESA_SOFTWARE", "1", 1);
 		} else if (strcmp(argv[i], "--lib") == 0 && i + 1 < argc) {
 			lib_path = argv[++i];
+		} else if (strcmp(argv[i], "--surface") == 0 && i + 1 < argc) {
+			extra_sid = (uint32_t)strtoul(argv[++i], NULL, 0);
 		}
 	}
 
@@ -194,6 +392,7 @@ main(int argc, char **argv)
 	    clear_ok ? "PASS" : "FAIL");
 	fflush(stdout);
 
+	int aligned_ok = 1;
 	int is_sw = (renderer == NULL ||
 	    strstr(renderer, "softpipe") != NULL ||
 	    strstr(renderer, "llvmpipe") != NULL);
@@ -224,34 +423,31 @@ main(int argc, char **argv)
 			LOAD_REQ(gl_check_fb, lib, gpa, "glCheckFramebufferStatus");
 			LOAD_REQ(gl_delete_fbs, lib, gpa, "glDeleteFramebuffers");
 
-			while (gl_get_error() != 0) {
+			/* Scanout surface(1) is informational (32B-aligned stride 4320). */
+			(void)test_surface("fb", 1u, NULL, img_target,
+			    gl_gen_textures, gl_bind_texture, gl_delete_textures,
+			    gl_gen_fbs, gl_bind_fb, gl_fb_tex2d, gl_check_fb, gl_delete_fbs,
+			    gl_viewport, gl_clear_color, gl_clear, gl_finish, gl_read_pixels, gl_get_error);
+
+			if (extra_sid != 0u) {
+				(void)test_surface("arg", extra_sid, NULL, img_target,
+				    gl_gen_textures, gl_bind_texture, gl_delete_textures,
+				    gl_gen_fbs, gl_bind_fb, gl_fb_tex2d, gl_check_fb, gl_delete_fbs,
+				    gl_viewport, gl_clear_color, gl_clear, gl_finish, gl_read_pixels, gl_get_error);
 			}
-			unsigned tex = 0, fb = 0;
-			gl_gen_textures(1, &tex);
-			gl_bind_texture(GL_TEXTURE_2D, tex);
-			img_target(GL_TEXTURE_2D, (void *)(uintptr_t)1u);
-			unsigned ierr = gl_get_error();
-			if (ierr != 0) {
-				printf("mesatest: surface_import(1) bind FAIL err=0x%x\n", ierr);
+
+			IOSurfaceRef aligned = create_aligned_bgra_surface(SURF_W, SURF_H, SURF_BPR);
+			if (aligned == NULL) {
+				printf("mesatest: IOSurfaceCreate(%dx%d bpr=%d) FAIL\n", SURF_W, SURF_H, SURF_BPR);
+				aligned_ok = 0;
 			} else {
-				gl_gen_fbs(1, &fb);
-				gl_bind_fb(GL_FRAMEBUFFER, fb);
-				gl_fb_tex2d(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
-				unsigned st = gl_check_fb(GL_FRAMEBUFFER);
-				unsigned char spx[4] = { 0, 0, 0, 0 };
-				unsigned rerr = 0;
-				if (st == GL_FRAMEBUFFER_COMPLETE) {
-					gl_read_pixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, spx);
-					rerr = gl_get_error();
-				}
-				printf("mesatest: surface_import(1) fbo=0x%x readerr=0x%x px=(%u,%u,%u,%u) %s\n",
-				    st, rerr, spx[0], spx[1], spx[2], spx[3],
-				    (st == GL_FRAMEBUFFER_COMPLETE && rerr == 0) ? "PASS" : "FAIL");
-				gl_bind_fb(GL_FRAMEBUFFER, 0);
-				gl_delete_fbs(1, &fb);
+				uint32_t sid = IOSurfaceGetID(aligned);
+				aligned_ok = test_surface("aligned", sid, aligned, img_target,
+				    gl_gen_textures, gl_bind_texture, gl_delete_textures,
+				    gl_gen_fbs, gl_bind_fb, gl_fb_tex2d, gl_check_fb, gl_delete_fbs,
+				    gl_viewport, gl_clear_color, gl_clear, gl_finish, gl_read_pixels, gl_get_error);
+				CFRelease(aligned);
 			}
-			gl_bind_texture(GL_TEXTURE_2D, 0);
-			gl_delete_textures(1, &tex);
 		}
 	}
 
@@ -259,6 +455,7 @@ main(int argc, char **argv)
 	destroy_ctx(ctx);
 	free(buf);
 	dlclose(lib);
-	printf("mesatest: %s\n", clear_ok ? "PASS" : "FAIL");
-	return clear_ok ? 0 : 1;
+	int overall = clear_ok && aligned_ok;
+	printf("mesatest: %s\n", overall ? "PASS" : "FAIL");
+	return overall ? 0 : 1;
 }

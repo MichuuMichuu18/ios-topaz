@@ -262,7 +262,7 @@
    soversion : host_machine.system() == 'windows' ? '' : '8',
 --- a/src/gallium/targets/osmesa/osmesa_target.c
 +++ b/src/gallium/targets/osmesa/osmesa_target.c
-@@ -26,6 +26,87 @@
+@@ -26,6 +26,114 @@
  
  #include "sw/null/null_sw_winsys.h"
  
@@ -316,6 +316,12 @@
 + * the kernel's GPU driver makes a buffer of the surface. NULL: the screen is not the GPU's, or
 + * the surface is not one plane of 32-bit pixels, blue first, in rows the GPU can address.
 + */
++#ifdef GALLIUM_FREEDRENO
++#include <errno.h>
++#include <stdio.h>
++#include <string.h>
++#endif
++
 +struct pipe_resource *
 +osmesa_surface_resource(struct pipe_screen *screen, uint32_t surface)
 +{
@@ -329,11 +335,24 @@
 +      .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
 +   };
 +   struct winsys_handle handle = { .type = WINSYS_HANDLE_TYPE_FD };
++   struct pipe_resource *res;
 +
-+   if (gpu_fd < 0 || redwood_drm_surface(gpu_fd, &s) != 0)
++   if (gpu_fd < 0) {
++      fprintf(stderr, "osmesa_surface_resource(%u): gpu_fd=%d\n", surface, gpu_fd);
 +      return NULL;
-+   if (s.pixel_format != 0x42475241 /* 'BGRA' */ || s.planes != 0)
++   }
++   errno = 0;
++   if (redwood_drm_surface(gpu_fd, &s) != 0) {
++      fprintf(stderr, "osmesa_surface_resource(%u): redwood_drm_surface failed errno=%d (%s)\n",
++              surface, errno, strerror(errno));
 +      return NULL;
++   }
++   if (s.pixel_format != 0x42475241 /* 'BGRA' */ || s.planes != 0) {
++      fprintf(stderr, "osmesa_surface_resource(%u): reject fmt=0x%x planes=%u %ux%u bpr=%u off=%u size=%llu\n",
++              surface, s.pixel_format, s.planes, s.width, s.height, s.row_bytes, s.offset,
++              (unsigned long long)s.size);
++      return NULL;
++   }
 +   /* (the surface comes in as Linux's buffers come in by file descriptor: see redwood-drm) */
 +   templ.width0 = s.width;
 +   templ.height0 = s.height;
@@ -341,7 +360,15 @@
 +   handle.stride = s.row_bytes;
 +   handle.offset = s.offset;
 +   handle.size = s.size;
-+   return screen->resource_from_handle(screen, &templ, &handle, 0);
++   errno = 0;
++   res = screen->resource_from_handle(screen, &templ, &handle, 0);
++   if (!res) {
++      fprintf(stderr, "osmesa_surface_resource(%u): resource_from_handle NULL errno=%d (%s) "
++              "%ux%u bpr=%u off=%u size=%llu fmt=0x%x mod=0x%llx\n",
++              surface, errno, strerror(errno), s.width, s.height, s.row_bytes, s.offset,
++              (unsigned long long)s.size, handle.format, (unsigned long long)handle.modifier);
++   }
++   return res;
 +#else
 +   return NULL;
 +#endif
@@ -350,7 +377,7 @@
  
  struct pipe_screen *
  osmesa_create_screen(void);
-@@ -37,6 +118,12 @@
+@@ -37,6 +145,12 @@
     struct sw_winsys *winsys;
     struct pipe_screen *screen;
  
