@@ -11,6 +11,7 @@ on:
     paths:
       - "userland/mesa/**"
       - "userland/gpu/rgputest.c"
+      - "userland/gpu/mesatest.c"
       - ".github/workflows/mesa.yml"
 
 concurrency:
@@ -97,6 +98,17 @@ jobs:
             userland/gpu/rgputest.c \
             -framework IOKit -framework CoreFoundation
           codesign -f -s - userland/mesa/build-mesa/out/rgputest
+          ls -lh userland/mesa/build-mesa/out
+
+      - name: Build mesatest
+        run: |
+          CC=$(xcrun --sdk iphoneos -f clang)
+          mkdir -p userland/mesa/build-mesa/out
+          "$CC" -target arm64-apple-ios16.0 -isysroot "$IOS_SDK" \
+            -O2 -Wall -Wextra \
+            -o userland/mesa/build-mesa/out/mesatest \
+            userland/gpu/mesatest.c
+          codesign -f -s - userland/mesa/build-mesa/out/mesatest
           ls -lh userland/mesa/build-mesa/out
 
       - name: Upload Mesa artifacts & logs
