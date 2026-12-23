@@ -22,17 +22,25 @@ if [ ! -d mesa-$VERSION ] || [ "$(cat mesa-$VERSION/.redwood-patches 2>/dev/null
 fi
 rm -rf mesa-$VERSION/src/redwood-drm
 cp -r "$ROOT/redwood-drm" mesa-$VERSION/src/redwood-drm
-if [ ! -x venv/bin/python3 ]; then
+if ! venv/bin/meson --version >/dev/null 2>&1; then
+	rm -rf venv
 	python3 -m venv venv
 	venv/bin/pip -q install meson mako pyyaml packaging
 fi
 export PATH=$B/venv/bin:${BISON_BIN_DIR:+$BISON_BIN_DIR:}/opt/homebrew/opt/bison/bin:/usr/local/opt/bison/bin:$PATH
 T=(-target arm64-apple-ios16.0 -isysroot "$SDK")
+CC_BIN="'$CC'"
+CXX_BIN="'$CXX'"
+if [ "${USE_CCACHE:-0}" = 1 ] && command -v ccache >/dev/null 2>&1; then
+	CCACHE_BIN=$(command -v ccache)
+	CC_BIN="'$CCACHE_BIN', '$CC'"
+	CXX_BIN="'$CCACHE_BIN', '$CXX'"
+fi
 cat > cross.ini <<INI
 [binaries]
-c = ['$CC', '-target', 'arm64-apple-ios16.0', '-isysroot', '$SDK']
-cpp = ['$CXX', '-target', 'arm64-apple-ios16.0', '-isysroot', '$SDK', '-fuse-cxa-atexit']
-objc = ['$CC', '-target', 'arm64-apple-ios16.0', '-isysroot', '$SDK']
+c = [$CC_BIN, '-target', 'arm64-apple-ios16.0', '-isysroot', '$SDK']
+cpp = [$CXX_BIN, '-target', 'arm64-apple-ios16.0', '-isysroot', '$SDK', '-fuse-cxa-atexit']
+objc = [$CC_BIN, '-target', 'arm64-apple-ios16.0', '-isysroot', '$SDK']
 ar = '$(xcrun -f ar)'
 ranlib = '$(xcrun -f ranlib)'
 strip = '$(xcrun -f strip)'

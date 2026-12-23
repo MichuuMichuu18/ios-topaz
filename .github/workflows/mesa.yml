@@ -39,18 +39,47 @@ jobs:
             echo "::warning::IOKit/IOKitLib.h missing from iPhoneOS.sdk"
             ls -la "$SDK/System/Library/Frameworks/IOKit.framework/Headers" || true
           fi
+          ls -la "$SDK/System/Library/Frameworks/IOSurface.framework/Headers/IOSurfaceRef.h" || true
           which bison flex m4 ninja python3 || true
           bison --version | head -n 1 || true
           flex --version | head -n 1 || true
           m4 --version | head -n 1 || true
 
+      - name: Cache built Mesa output
+        id: mesa_out
+        uses: actions/cache@v4
+        with:
+          path: |
+            userland/mesa/build-mesa/out/libOSMesa.8.dylib
+            userland/mesa/build-mesa/out/exported-gl.txt
+            userland/mesa/build-mesa/out/gl.xml
+          key: mesa-out-25.0.7-${{ inputs.drivers || 'softpipe,freedreno' }}-${{ hashFiles('userland/mesa/**', '!userland/mesa/build-mesa/**') }}
+
       - name: Cache GNU Bison 3.8.2
+        if: steps.mesa_out.outputs.cache-hit != 'true'
         uses: actions/cache@v4
         with:
           path: ~/bison-3.8.2
           key: macos-intel-bison-3.8.2
 
-      - name: Ensure GNU Bison 3.x
+      - name: Cache Mesa 25.0.7 tarball
+        if: steps.mesa_out.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: userland/mesa/build-mesa/mesa-25.0.7.tar.xz
+          key: mesa-tarball-25.0.7
+
+      - name: Cache ccache
+        if: steps.mesa_out.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache-mesa
+          key: macos-15-intel-mesa-ccache-${{ hashFiles('userland/mesa/**', '!userland/mesa/build-mesa/**') }}-${{ github.run_id }}
+          restore-keys: |
+            macos-15-intel-mesa-ccache-
+
+      - name: Ensure GNU Bison 3.x & ccache
+        if: steps.mesa_out.outputs.cache-hit != 'true'
         run: |
           bison_ge3() {
             [ -x "$1" ] || return 1
@@ -81,12 +110,23 @@ jobs:
           "$BISON_BIN/bison" --version | head -n 1
           echo "BISON_BIN_DIR=$BISON_BIN" >> "$GITHUB_ENV"
           echo "$BISON_BIN" >> "$GITHUB_PATH"
+          command -v ccache >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install ccache || true
+          ccache --version | head -n 1 || true
 
       - name: Build libOSMesa.8.dylib (Mesa 25.0.7)
+        if: steps.mesa_out.outputs.cache-hit != 'true'
         env:
           DRIVERS: ${{ inputs.drivers || 'softpipe,freedreno' }}
+          USE_CCACHE: "1"
+          CCACHE_COMPILERCHECK: content
+          CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime,file_macro,pch_defines
+          CCACHE_MAXSIZE: 2G
         run: |
+          export CCACHE_DIR="$HOME/.ccache-mesa"
+          export CCACHE_BASEDIR="$PWD/userland/mesa/build-mesa"
+          mkdir -p "$CCACHE_DIR"
           bash userland/mesa/mk-mesa-mac.sh
+          ccache -s || true
 
       - name: Build rgputest
         run: |
@@ -107,7 +147,8 @@ jobs:
           "$CC" -target arm64-apple-ios16.0 -isysroot "$IOS_SDK" \
             -O2 -Wall -Wextra \
             -o userland/mesa/build-mesa/out/mesatest \
-            userland/gpu/mesatest.c
+            userland/gpu/mesatest.c \
+            -framework IOKit -framework IOSurface -framework CoreFoundation
           codesign -f -s - userland/mesa/build-mesa/out/mesatest
           ls -lh userland/mesa/build-mesa/out
 
