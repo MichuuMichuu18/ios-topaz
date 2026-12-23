@@ -1,0 +1,150 @@
+diff --git a/bsd/dev/ddv_gpu_core.c b/bsd/dev/ddv_gpu_core.c
+index cde5a8a..37b7748 100644
+--- a/bsd/dev/ddv_gpu_core.c
++++ b/bsd/dev/ddv_gpu_core.c
+@@ -101,6 +101,8 @@ struct ddv_bo {
+ 	uint64_t size;
+ 	uint64_t iova;
+ 	uint32_t last_fence;
++	int zombie;
++	uint32_t refs;
+ 	int imported;
+ 	void *import_ctx;
+ 	ddv_gpu_import_rel_fn import_rel;
+@@ -732,6 +734,8 @@ ddv_gpu_bo_alloc(uint64_t owner, uint64_t size, uint32_t flags,
+ 	g_bos[i].size = size;
+ 	g_bos[i].iova = iova;
+ 	g_bos[i].last_fence = 0u;
++	g_bos[i].zombie = 0;
++	g_bos[i].refs = 1u;
+ 	*handle_out = g_bos[i].handle;
+ 	lck_mtx_unlock(&ddv_gpu_mtx);
+ 	return 0;
+@@ -924,18 +928,19 @@ ddv_gpu_bo_get_import_ctx(uint64_t owner, uint32_t handle, void **ctx_out)
+ }
+ 
+ static void
+-ddv_bo_free_locked(struct ddv_bo *bo,
++static void
++ddv_bo_maybe_reap_locked(struct ddv_bo *bo,
+     ddv_gpu_import_rel_fn *rel_fn_out, void **rel_ctx_out)
+ {
+ 	*rel_fn_out = NULL;
+ 	*rel_ctx_out = NULL;
++	if (!bo->zombie || bo->refs != 0u) {
++		return;
++	}
+ 	if (bo->last_fence != 0u) {
+ 		ddv_fence_refresh();
+ 		if (g_completed_fence < bo->last_fence) {
+-			uint32_t f = bo->last_fence;
+-			lck_mtx_unlock(&ddv_gpu_mtx);
+-			(void)ddv_gpu_wait_fence(f, 2, 0);
+-			lck_mtx_lock(&ddv_gpu_mtx);
++			return;
+ 		}
+ 	}
+ 	ddv_smmu_unmap_gem(bo->iova, bo->alloc_size);
+@@ -951,6 +956,29 @@ ddv_bo_free_locked(struct ddv_bo *bo,
+ 	bzero(bo, sizeof(*bo));
+ }
+ 
++static void
++ddv_bo_ref_locked(struct ddv_bo *bo)
++{
++	bo->refs++;
++}
++
++static void
++ddv_bo_unref_locked(struct ddv_bo *bo,
++    ddv_gpu_import_rel_fn *rel_fn_out, void **rel_ctx_out)
++{
++	if (bo->refs > 0u) {
++		bo->refs--;
++	}
++	ddv_bo_maybe_reap_locked(bo, rel_fn_out, rel_ctx_out);
++}
++
++ddv_bo_free_locked(struct ddv_bo *bo,
++    ddv_gpu_import_rel_fn *rel_fn_out, void **rel_ctx_out)
++{
++	bo->zombie = 1;
++	ddv_bo_maybe_reap_locked(bo, rel_fn_out, rel_ctx_out);
++}
++
+ int
+ ddv_gpu_bo_close(uint64_t owner, uint32_t handle)
+ {
+@@ -1046,10 +1074,11 @@ ddv_gpu_bo_cpu_prep(uint64_t owner, uint32_t handle, uint32_t op,
+ 
+ 	lck_mtx_lock(&ddv_gpu_mtx);
+ 	bo = ddv_bo_find_locked(owner, handle);
+-	if (bo == NULL) {
++	if (bo == NULL || bo->zombie) {
+ 		lck_mtx_unlock(&ddv_gpu_mtx);
+ 		return ENOENT;
+ 	}
++	ddv_bo_ref_locked(bo);
+ 	fence = bo->last_fence;
+ 	va = bo->va;
+ 	sz = bo->alloc_size;
+@@ -1059,18 +1088,31 @@ ddv_gpu_bo_cpu_prep(uint64_t owner, uint32_t handle, uint32_t op,
+ 		ddv_fence_refresh();
+ 		if (__atomic_load_n(&g_completed_fence, __ATOMIC_ACQUIRE) < fence) {
+ 			if ((op & DDV_PREP_NOSYNC) != 0u) {
++				lck_mtx_lock(&ddv_gpu_mtx);
++				ddv_gpu_import_rel_fn rel_fn = NULL;
++				void *rel_ctx = NULL;
++				ddv_bo_unref_locked(bo, &rel_fn, &rel_ctx);
++				lck_mtx_unlock(&ddv_gpu_mtx);
++				if (rel_fn != NULL) {
++					rel_fn(rel_ctx);
++				}
+ 				return EBUSY;
+ 			}
+ 			err = ddv_gpu_wait_fence(fence, tv_sec, tv_nsec);
+-			if (err != 0) {
+-				return err;
+-			}
+ 		}
+ 	}
+-	if (va != NULL && (op & (DDV_PREP_READ | DDV_PREP_WRITE)) != 0u) {
++	if (err == 0 && va != NULL && (op & (DDV_PREP_READ | DDV_PREP_WRITE)) != 0u) {
+ 		ddv_dcache_inval(va, sz);
+ 	}
+-	return 0;
++	lck_mtx_lock(&ddv_gpu_mtx);
++	ddv_gpu_import_rel_fn rel_fn = NULL;
++	void *rel_ctx = NULL;
++	ddv_bo_unref_locked(bo, &rel_fn, &rel_ctx);
++	lck_mtx_unlock(&ddv_gpu_mtx);
++	if (rel_fn != NULL) {
++		rel_fn(rel_ctx);
++	}
++	return err;
+ }
+ 
+ int
+@@ -1080,14 +1122,21 @@ ddv_gpu_bo_cpu_fini(uint64_t owner, uint32_t handle)
+ 
+ 	lck_mtx_lock(&ddv_gpu_mtx);
+ 	bo = ddv_bo_find_locked(owner, handle);
+-	if (bo == NULL) {
++	if (bo == NULL || bo->zombie) {
+ 		lck_mtx_unlock(&ddv_gpu_mtx);
+ 		return ENOENT;
+ 	}
++	ddv_bo_ref_locked(bo);
+ 	if (bo->va != NULL) {
+ 		ddv_dcache_clean(bo->va, bo->alloc_size);
+ 	}
++	ddv_gpu_import_rel_fn rel_fn = NULL;
++	void *rel_ctx = NULL;
++	ddv_bo_unref_locked(bo, &rel_fn, &rel_ctx);
+ 	lck_mtx_unlock(&ddv_gpu_mtx);
++	if (rel_fn != NULL) {
++		rel_fn(rel_ctx);
++	}
+ 	return 0;
+ }
+ 
