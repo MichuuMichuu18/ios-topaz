@@ -1,0 +1,273 @@
+diff --git a/bsd/dev/ddv_gpu_core.c b/bsd/dev/ddv_gpu_core.c
+index 37b7748..c46a2dc 100644
+--- a/bsd/dev/ddv_gpu_core.c
++++ b/bsd/dev/ddv_gpu_core.c
+@@ -669,6 +669,8 @@ ddv_gpu_core_timestamp_ns(void)
+ 	return ns;
+ }
+ 
++static void ddv_bo_reap_zombies_locked(void);
++
+ int
+ ddv_gpu_bo_alloc(uint64_t owner, uint64_t size, uint32_t flags,
+     uint32_t *handle_out)
+@@ -698,6 +700,7 @@ ddv_gpu_bo_alloc(uint64_t owner, uint64_t size, uint32_t flags,
+ 	ddv_dcache_clean(va, alloc_sz);
+ 
+ 	lck_mtx_lock(&ddv_gpu_mtx);
++	ddv_bo_reap_zombies_locked();
+ 	for (i = 0u; i < DDV_GPU_MAX_BOS; i++) {
+ 		if (!g_bos[i].used) {
+ 			break;
+@@ -751,7 +754,7 @@ ddv_gpu_bo_get_info(uint64_t owner, uint32_t handle, struct ddv_gpu_bo_info *out
+ 	}
+ 	lck_mtx_lock(&ddv_gpu_mtx);
+ 	bo = ddv_bo_find_locked(owner, handle);
+-	if (bo == NULL) {
++	if (bo == NULL || bo->zombie) {
+ 		lck_mtx_unlock(&ddv_gpu_mtx);
+ 		return ENOENT;
+ 	}
+@@ -775,7 +778,7 @@ ddv_gpu_bo_get_kmap(uint64_t owner, uint32_t handle,
+ 	}
+ 	lck_mtx_lock(&ddv_gpu_mtx);
+ 	bo = ddv_bo_find_locked(owner, handle);
+-	if (bo == NULL) {
++	if (bo == NULL || bo->zombie) {
+ 		lck_mtx_unlock(&ddv_gpu_mtx);
+ 		return ENOENT;
+ 	}
+@@ -796,7 +799,7 @@ ddv_gpu_bo_get_md(uint64_t owner, uint32_t handle, void **md_out,
+ 	}
+ 	lck_mtx_lock(&ddv_gpu_mtx);
+ 	bo = ddv_bo_find_locked(owner, handle);
+-	if (bo == NULL) {
++	if (bo == NULL || bo->zombie) {
+ 		lck_mtx_unlock(&ddv_gpu_mtx);
+ 		return ENOENT;
+ 	}
+@@ -868,6 +871,7 @@ ddv_gpu_bo_import(uint64_t owner, uint64_t size, uint32_t flags,
+ 	}
+ 
+ 	lck_mtx_lock(&ddv_gpu_mtx);
++	ddv_bo_reap_zombies_locked();
+ 	for (i = 0u; i < DDV_GPU_MAX_BOS; i++) {
+ 		if (!g_bos[i].used) {
+ 			break;
+@@ -900,6 +904,8 @@ ddv_gpu_bo_import(uint64_t owner, uint64_t size, uint32_t flags,
+ 	g_bos[i].size = size;
+ 	g_bos[i].iova = iova;
+ 	g_bos[i].last_fence = 0u;
++	g_bos[i].zombie = 0;
++	g_bos[i].refs = 1u;
+ 	g_bos[i].imported = 1;
+ 	g_bos[i].import_ctx = import_ctx;
+ 	g_bos[i].import_rel = rel_fn;
+@@ -918,7 +924,7 @@ ddv_gpu_bo_get_import_ctx(uint64_t owner, uint32_t handle, void **ctx_out)
+ 	}
+ 	lck_mtx_lock(&ddv_gpu_mtx);
+ 	bo = ddv_bo_find_locked(owner, handle);
+-	if (bo == NULL) {
++	if (bo == NULL || bo->zombie) {
+ 		lck_mtx_unlock(&ddv_gpu_mtx);
+ 		return ENOENT;
+ 	}
+@@ -927,7 +933,6 @@ ddv_gpu_bo_get_import_ctx(uint64_t owner, uint32_t handle, void **ctx_out)
+ 	return 0;
+ }
+ 
+-static void
+ static void
+ ddv_bo_maybe_reap_locked(struct ddv_bo *bo,
+     ddv_gpu_import_rel_fn *rel_fn_out, void **rel_ctx_out)
+@@ -972,11 +977,41 @@ ddv_bo_unref_locked(struct ddv_bo *bo,
+ 	ddv_bo_maybe_reap_locked(bo, rel_fn_out, rel_ctx_out);
+ }
+ 
++static void
+ ddv_bo_free_locked(struct ddv_bo *bo,
+     ddv_gpu_import_rel_fn *rel_fn_out, void **rel_ctx_out)
+ {
++	if (bo->zombie) {
++		*rel_fn_out = NULL;
++		*rel_ctx_out = NULL;
++		return;
++	}
+ 	bo->zombie = 1;
+-	ddv_bo_maybe_reap_locked(bo, rel_fn_out, rel_ctx_out);
++	ddv_bo_unref_locked(bo, rel_fn_out, rel_ctx_out);
++}
++
++static void
++ddv_bo_reap_zombies_locked(void)
++{
++	uint32_t i;
++
++	if (!g_ready) {
++		return;
++	}
++	ddv_fence_refresh();
++	for (i = 0u; i < DDV_GPU_MAX_BOS; i++) {
++		if (g_bos[i].used && g_bos[i].zombie && g_bos[i].refs == 0u) {
++			ddv_gpu_import_rel_fn rel_fn = NULL;
++			void *rel_ctx = NULL;
++
++			ddv_bo_maybe_reap_locked(&g_bos[i], &rel_fn, &rel_ctx);
++			if (rel_fn != NULL) {
++				lck_mtx_unlock(&ddv_gpu_mtx);
++				rel_fn(rel_ctx);
++				lck_mtx_lock(&ddv_gpu_mtx);
++			}
++		}
++	}
+ }
+ 
+ int
+@@ -986,7 +1021,7 @@ ddv_gpu_bo_close(uint64_t owner, uint32_t handle)
+ 
+ 	lck_mtx_lock(&ddv_gpu_mtx);
+ 	bo = ddv_bo_find_locked(owner, handle);
+-	if (bo == NULL) {
++	if (bo == NULL || bo->zombie) {
+ 		lck_mtx_unlock(&ddv_gpu_mtx);
+ 		return ENOENT;
+ 	}
+@@ -1007,7 +1042,7 @@ ddv_gpu_owner_cleanup(uint64_t owner)
+ 
+ 	lck_mtx_lock(&ddv_gpu_mtx);
+ 	for (i = 0u; i < DDV_GPU_MAX_BOS; i++) {
+-		if (g_bos[i].used && g_bos[i].owner == owner) {
++		if (g_bos[i].used && g_bos[i].owner == owner && !g_bos[i].zombie) {
+ 			ddv_gpu_import_rel_fn rel_fn = NULL;
+ 			void *rel_ctx = NULL;
+ 			ddv_bo_free_locked(&g_bos[i], &rel_fn, &rel_ctx);
+@@ -1023,6 +1058,7 @@ ddv_gpu_owner_cleanup(uint64_t owner)
+ 			bzero(&g_queues[i], sizeof(g_queues[i]));
+ 		}
+ 	}
++	ddv_bo_reap_zombies_locked();
+ 	lck_mtx_unlock(&ddv_gpu_mtx);
+ }
+ 
+@@ -1203,7 +1239,7 @@ ddv_gpu_submit(uint64_t owner, uint32_t queue_id __unused,
+ 	lck_mtx_lock(&ddv_gpu_mtx);
+ 	for (i = 0u; i < nr_bos; i++) {
+ 		bptrs[i] = ddv_bo_find_locked(owner, bos[i].handle);
+-		if (bptrs[i] == NULL) {
++		if (bptrs[i] == NULL || bptrs[i]->zombie) {
+ 			lck_mtx_unlock(&ddv_gpu_mtx);
+ 			return ENOENT;
+ 		}
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index a20ab55..41de122 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -404,6 +404,9 @@ private:
+ 	task_t   fTask;
+ 	uint64_t fOwner;
+ 	IOLock  *fLock;
++	uint32_t fInFlight;
++	bool     fClosing;
++	IOReturn externalMethodImpl(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch, OSObject *target, void *reference);
+ 
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID,
+@@ -510,6 +513,8 @@ RedwoodGPUUserClient::initWithTask(task_t owningTask, void *securityID,
+ 	}
+ 	fTask = owningTask;
+ 	fOwner = rgpu_alloc_owner();
++	fInFlight = 0u;
++	fClosing = false;
+ 	return true;
+ }
+ 
+@@ -522,13 +527,20 @@ RedwoodGPUUserClient::start(IOService *provider)
+ IOReturn
+ RedwoodGPUUserClient::clientClose(void)
+ {
+-	uint64_t owner;
++	uint64_t owner = 0ull;
+ 	if (fLock != NULL) {
+ 		IOLockLock(fLock);
+-	}
+-	owner = __atomic_exchange_n(&fOwner, 0ull, __ATOMIC_ACQ_REL);
+-	if (fLock != NULL) {
++		fClosing = true;
++		while (fInFlight > 0u) {
++			IOLockUnlock(fLock);
++			IOSleep(1);
++			IOLockLock(fLock);
++		}
++		owner = __atomic_exchange_n(&fOwner, 0ull, __ATOMIC_ACQ_REL);
+ 		IOLockUnlock(fLock);
++	} else {
++		fClosing = true;
++		owner = __atomic_exchange_n(&fOwner, 0ull, __ATOMIC_ACQ_REL);
+ 	}
+ 	if (owner != 0ull) {
+ 		ddv_gpu_owner_cleanup(owner);
+@@ -566,9 +578,12 @@ RedwoodGPUUserClient::clientMemoryForType(UInt32 type,
+ 		return kIOReturnBadArgument;
+ 	}
+ 	void *ctx = NULL;
++	if (fLock == NULL) {
++		return kIOReturnNotOpen;
++	}
+ 	IOLockLock(fLock);
+ 	owner = __atomic_load_n(&fOwner, __ATOMIC_ACQUIRE);
+-	if (owner == 0ull) {
++	if (fClosing || owner == 0ull) {
+ 		IOLockUnlock(fLock);
+ 		return kIOReturnNotOpen;
+ 	}
+@@ -591,22 +606,48 @@ RedwoodGPUUserClient::clientMemoryForType(UInt32 type,
+ 	}
+ 	void *md_raw = NULL;
+ 	err = ddv_gpu_bo_get_md(owner, type, &md_raw, &sz);
+-	IOLockUnlock(fLock);
+ 	if (err != 0) {
++		IOLockUnlock(fLock);
+ 		return rgpu_errno_to_ioret(err);
+ 	}
+ 	if (md_raw == NULL || sz == 0ull) {
++		IOLockUnlock(fLock);
+ 		return kIOReturnInternalError;
+ 	}
+ 	IOMemoryDescriptor *md = (IOMemoryDescriptor *)md_raw;
+ 	md->retain();
+ 	*options = kIOMapDefaultCache;
+ 	*memory = md;
++	IOLockUnlock(fLock);
+ 	return kIOReturnSuccess;
+ }
+ 
+ IOReturn
+-RedwoodGPUUserClient::externalMethod(uint32_t selector,
++RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
++{
++	if (fLock == NULL) {
++		return kIOReturnNotOpen;
++	}
++	IOLockLock(fLock);
++	if (fClosing || fOwner == 0ull) {
++		IOLockUnlock(fLock);
++		return kIOReturnNotOpen;
++	}
++	fInFlight++;
++	IOLockUnlock(fLock);
++
++	IOReturn ret = externalMethodImpl(selector, args, dispatch, target, reference);
++
++	IOLockLock(fLock);
++	if (fInFlight > 0u) {
++		fInFlight--;
++	}
++	IOLockUnlock(fLock);
++	return ret;
++}
++
++IOReturn
++RedwoodGPUUserClient::externalMethodImpl(uint32_t selector,
+     IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch,
+     __unused OSObject *target, __unused void *reference)
