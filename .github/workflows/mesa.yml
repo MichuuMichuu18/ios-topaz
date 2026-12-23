@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -65,7 +65,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/bison-3.8.2
-          key: macos-intel-bison-3.8.2
+          key: macos-15-arm64-bison-3.8.2
 
       - name: Cache Mesa 25.0.7 tarball
         if: steps.mesa_out.outputs.cache-hit != 'true'
@@ -79,9 +79,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.ccache-mesa
-          key: macos-15-intel-mesa-ccache-${{ hashFiles('userland/mesa/**', '!userland/mesa/build-mesa/**') }}-${{ github.run_id }}
+          key: macos-15-arm64-mesa-ccache-${{ hashFiles('userland/mesa/**', '!userland/mesa/build-mesa/**') }}-${{ github.run_id }}
           restore-keys: |
-            macos-15-intel-mesa-ccache-
+            macos-15-arm64-mesa-ccache-
 
       - name: Ensure GNU Bison 3.x & ccache
         if: steps.mesa_out.outputs.cache-hit != 'true'
