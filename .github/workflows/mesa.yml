@@ -26,7 +26,12 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Select Xcode & inspect iPhoneOS SDK
+        env:
+          DRIVERS_IN: ${{ inputs.drivers || 'softpipe,freedreno' }}
         run: |
+          DRIVERS_KEY=$(printf '%s' "$DRIVERS_IN" | sed 's/[^A-Za-z0-9._-]/-/g')
+          echo "DRIVERS_KEY=$DRIVERS_KEY" >> "$GITHUB_ENV"
+          echo "DRIVERS_KEY=$DRIVERS_KEY"
           XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           sudo xcode-select -s "$XC"
@@ -53,7 +58,7 @@ jobs:
             userland/mesa/build-mesa/out/libOSMesa.8.dylib
             userland/mesa/build-mesa/out/exported-gl.txt
             userland/mesa/build-mesa/out/gl.xml
-          key: mesa-out-25.0.7-${{ inputs.drivers || 'softpipe,freedreno' }}-${{ hashFiles('userland/mesa/**', '!userland/mesa/build-mesa/**') }}
+          key: mesa-out-25.0.7-${{ env.DRIVERS_KEY }}-${{ hashFiles('userland/mesa/**', '!userland/mesa/build-mesa/**') }}
 
       - name: Cache GNU Bison 3.8.2
         if: steps.mesa_out.outputs.cache-hit != 'true'
