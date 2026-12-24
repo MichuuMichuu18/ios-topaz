@@ -24,7 +24,7 @@ concurrency:
 jobs:
   build:
     runs-on: ${{ inputs.runner || 'macos-15-intel' }}
-    timeout-minutes: 90
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
@@ -87,6 +87,7 @@ jobs:
             macos-15-${{ runner.arch }}-mesa-ccache-
 
       - name: Ensure GNU Bison 3.x & ccache
+        timeout-minutes: 10
         if: steps.mesa_out.outputs.cache-hit != 'true'
         run: |
           bison_ge3() {
@@ -118,7 +119,27 @@ jobs:
           "$BISON_BIN/bison" --version | head -n 1
           echo "BISON_BIN_DIR=$BISON_BIN" >> "$GITHUB_ENV"
           echo "$BISON_BIN" >> "$GITHUB_PATH"
-          command -v ccache >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install ccache || true
+          if ! command -v ccache >/dev/null 2>&1; then
+            CCACHE_WRAP="$HOME/ccache-bin"
+            CCACHE_TMP=$(mktemp -d)
+            mkdir -p "$CCACHE_WRAP"
+            CCACHE_URL=$(curl -fsSL --max-time 20 https://api.github.com/repos/ccache/ccache/releases/latest 2>/dev/null \
+              | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next((a["browser_download_url"] for a in d.get("assets",[]) if a.get("name","").endswith("-darwin.tar.gz")), ""))' 2>/dev/null || true)
+            [ -n "$CCACHE_URL" ] || CCACHE_URL="https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-darwin.tar.gz"
+            if curl -fsSL --retry 2 --max-time 60 "$CCACHE_URL" -o "$CCACHE_TMP/ccache.tar.gz" 2>/dev/null \
+              && tar -xzf "$CCACHE_TMP/ccache.tar.gz" -C "$CCACHE_TMP" 2>/dev/null; then
+              FOUND=$(find "$CCACHE_TMP" -maxdepth 3 -name ccache -type f 2>/dev/null | head -n 1 || true)
+              if [ -n "$FOUND" ] && cp "$FOUND" "$CCACHE_WRAP/ccache" && chmod +x "$CCACHE_WRAP/ccache" && "$CCACHE_WRAP/ccache" --version >/dev/null 2>&1; then
+                echo "$CCACHE_WRAP" >> "$GITHUB_PATH"
+                export PATH="$CCACHE_WRAP:$PATH"
+              else
+                echo "::warning::downloaded ccache binary unusable; building without ccache"
+              fi
+            else
+              echo "::warning::ccache download failed; building without ccache"
+            fi
+            rm -rf "$CCACHE_TMP"
+          fi
           ccache --version | head -n 1 || true
 
       - name: Build libOSMesa.8.dylib (Mesa 25.0.7)
