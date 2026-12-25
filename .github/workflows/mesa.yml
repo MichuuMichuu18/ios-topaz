@@ -8,13 +8,13 @@ on:
         default: "softpipe,freedreno"
       runner:
         description: GitHub-hosted macOS runner label
-        default: "macos-15-intel"
+        default: "macos-15"
   push:
     branches: [main, topaz, ddv-sprout]
     paths:
       - "userland/mesa/**"
-      - "userland/gpu/rgputest.c"
-      - "userland/gpu/mesatest.c"
+      - "userland/gpu/**"
+      - "tools/mkeagl.py"
       - ".github/workflows/mesa.yml"
 
 concurrency:
@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
@@ -180,6 +180,50 @@ jobs:
             -framework IOKit -framework IOSurface -framework CoreFoundation
           codesign -f -s - userland/mesa/build-mesa/out/mesatest
           ls -lh userland/mesa/build-mesa/out
+
+      - name: Build libtopaz-gl.dylib, libtopaz-inject.dylib, bbd_wrap
+        run: |
+          CC=$(xcrun --sdk iphoneos -f clang)
+          OUT=userland/mesa/build-mesa/out
+          GEN=$(mktemp -d)
+          trap 'rm -rf "$GEN"' EXIT
+          mkdir -p "$OUT"
+
+          python3 tools/mkeagl.py \
+            --slots userland/gpu/eagl_slots.txt \
+            --eagl userland/gpu/eagl.c \
+            --gl-xml "$OUT/gl.xml" \
+            --exports "$OUT/exported-gl.txt" \
+            --out "$GEN/eagl_gen.h" \
+            --list-aliases
+
+          "$CC" -target arm64-apple-ios16.0 -isysroot "$IOS_SDK" \
+            -dynamiclib -O2 -Wall -Wextra \
+            -install_name /topaz/lib/libtopaz-gl.dylib \
+            -I"$GEN" -Iuserland/gpu \
+            -o "$OUT/libtopaz-gl.dylib" \
+            userland/gpu/eagl.c userland/gpu/gl_osmesa.c \
+            "$OUT/libOSMesa.8.dylib" \
+            -framework CoreFoundation -framework IOKit -framework IOSurface -lobjc
+          codesign -f -s - "$OUT/libtopaz-gl.dylib"
+
+          "$CC" -target arm64-apple-ios16.0 -isysroot "$IOS_SDK" \
+            -dynamiclib -O2 -Wall -Wextra \
+            -install_name /topaz/lib/libtopaz-inject.dylib \
+            -o "$OUT/libtopaz-inject.dylib" \
+            userland/gpu/topaz_inject.c \
+            -framework CoreFoundation -framework IOKit -lobjc
+          codesign -f -s - "$OUT/libtopaz-inject.dylib"
+
+          "$CC" -target arm64-apple-ios16.0 -isysroot "$IOS_SDK" \
+            -O2 -Wall -Wextra \
+            -o "$OUT/bbd_wrap" \
+            userland/gpu/bbd_wrap.c
+          codesign -f -s - "$OUT/bbd_wrap"
+
+          otool -L "$OUT/libtopaz-gl.dylib" "$OUT/libtopaz-inject.dylib" "$OUT/bbd_wrap"
+          nm -gU "$OUT/libtopaz-gl.dylib" | grep redwood_gl_ || true
+          ls -lh "$OUT"
 
       - name: Upload Mesa artifacts & logs
         if: always()

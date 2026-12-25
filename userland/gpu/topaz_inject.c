@@ -1,6 +1,6 @@
 /*
  * libtopaz-inject.dylib (private build, local only): inserted into backboardd
- * (DYLD_INSERT_LIBRARIES in its launchd job). When the kernel has published the
+ * (DYLD_INSERT_LIBRARIES via bbd_wrap). When the kernel has published the
  * GPU service (boot-arg gpu=1, TopazAdreno.cpp), it loads the OpenGL ES library
  * that stands behind EAGLContext, so CoreAnimation's window server draws with
  * the Adreno instead of its software renderer. gl=0 in the boot-args: never.
@@ -8,19 +8,18 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <mach/mach.h>
+#include <objc/runtime.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
-#include <unistd.h>
-#include <syslog.h>
-#include <signal.h>
-#include <dlfcn.h>
-#include <execinfo.h>
 #include <sys/ucontext.h>
-#include <objc/runtime.h>
-#include <mach/mach.h>
-#include <stdint.h>
+#include <syslog.h>
+#include <unistd.h>
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
@@ -40,9 +39,35 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);
 #define FN_FUNCTION_UNIFORM     0x1884b21acUL   /* CA::OGL::GLContext::function_uniform(unsigned, unsigned long, unsigned long, float const*) */
 
 static uintptr_t slide;
+static uintptr_t crash_cache_base;
+static size_t crash_cache_len;
+static uintptr_t crash_inject_base;
+static uintptr_t crash_gl_base;
+static uintptr_t crash_osmesa_base;
 
-static void *
-replace_virtual(const char *what, uintptr_t slot, uintptr_t expected, void *replacement)
+static int
+bootarg_has(const char *args, const char *token)
+{
+	size_t tlen = strlen(token);
+
+	for (const char *p = args; *p != '\0'; ) {
+		while (*p == ' ' || *p == '\t') {
+			p++;
+		}
+		if (*p == '\0') {
+			break;
+		}
+		size_t len = strcspn(p, " \t");
+		if (len == tlen && memcmp(p, token, tlen) == 0) {
+			return 1;
+		}
+		p += len;
+	}
+	return 0;
+}
+
+static int
+replace_virtual(const char *what, uintptr_t slot, uintptr_t expected, void *replacement, void **orig_out)
 {
 	uintptr_t *entry = (uintptr_t *)(slot + slide);
 	vm_address_t page = (vm_address_t)entry & ~(vm_address_t)(vm_page_size - 1);
@@ -50,16 +75,19 @@ replace_virtual(const char *what, uintptr_t slot, uintptr_t expected, void *repl
 
 	if (*entry != expected + slide) {
 		fprintf(stderr, "topaz-gl: %s: slot holds %#lx, expected %#lx: left alone\n", what, *entry - slide, expected);
-		return NULL;
+		return 0;
 	}
 	if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
 		fprintf(stderr, "topaz-gl: %s: table not writable\n", what);
-		return NULL;
+		return 0;
 	}
 	original = (void *)*entry;
-	*entry = (uintptr_t)replacement;
+	if (orig_out != NULL) {
+		__atomic_store_n(orig_out, original, __ATOMIC_RELEASE);
+	}
+	__atomic_store_n(entry, (uintptr_t)replacement, __ATOMIC_RELEASE);
 	vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
-	return original;
+	return 1;
 }
 
 static int (*orig_function_supported)(void *context);
@@ -68,26 +96,34 @@ static void (*orig_function_uniform)(void *context, unsigned index, size_t compo
 static void (*gl_function_values)(void *context, unsigned function, unsigned index, size_t components, size_t count,
     const float *values);
 
-static unsigned
+static int
 context_function(void *context)
 {
-	return *(*(uint8_t **)((char *)context + 0x10) + 0x10);
+	if (context == NULL) {
+		return -1;
+	}
+	uint8_t *state = *(uint8_t **)((char *)context + 0x10);
+	if (state == NULL) {
+		return -1;
+	}
+	return (int)*(state + 0x10);
 }
 
 static int
 my_function_supported(void *context)
 {
 	static uint8_t said[256];
-	int supported = orig_function_supported(context);
-	unsigned function = context_function(context);
+	int (*orig)(void *) = __atomic_load_n(&orig_function_supported, __ATOMIC_ACQUIRE);
+	int supported = orig != NULL ? orig(context) : 0;
+	int function = context_function(context);
 
-	if (!supported) {
+	if (!supported && function >= 0) {
 		if (gl_function_refused != NULL) {
-			gl_function_refused(function);
+			gl_function_refused((unsigned)function);
 		}
 		if (!said[function & 255]) {
 			said[function & 255] = 1;
-			fprintf(stderr, "topaz-gl: CoreAnimation's GL renderer has no function %u\n", function);
+			fprintf(stderr, "topaz-gl: CoreAnimation's GL renderer has no function %d\n", function);
 		}
 	}
 	return supported;
@@ -96,8 +132,16 @@ my_function_supported(void *context)
 static void
 my_function_uniform(void *context, unsigned index, size_t components, size_t count, const float *values)
 {
-	gl_function_values(context, context_function(context), index, components, count, values);
-	orig_function_uniform(context, index, components, count, values);
+	int function = context_function(context);
+	void (*orig)(void *, unsigned, size_t, size_t, const float *) =
+	    __atomic_load_n(&orig_function_uniform, __ATOMIC_ACQUIRE);
+
+	if (function >= 0 && gl_function_values != NULL) {
+		gl_function_values(context, (unsigned)function, index, components, count, values);
+	}
+	if (orig != NULL) {
+		orig(context, index, components, count, values);
+	}
 }
 
 static void
@@ -105,6 +149,8 @@ gl_hooks(void *lib)
 {
 	size_t length = 0;
 	const void *cache = _dyld_get_shared_cache_range(&length);
+	int ok_sup;
+	int ok_uni = 0;
 
 	if (cache == NULL || lib == NULL) {
 		return;
@@ -113,47 +159,148 @@ gl_hooks(void *lib)
 	gl_function_refused = (void (*)(unsigned))dlsym(lib, "redwood_gl_function_refused");
 	gl_function_values = (void (*)(void *, unsigned, unsigned, size_t, size_t, const float *))dlsym(lib,
 	    "redwood_gl_function_values");
-	orig_function_supported = replace_virtual("function_supported", VSLOT(VT_GLES_CONTEXT, 0x378), FN_FUNCTION_SUPPORTED,
-	    my_function_supported);
+	ok_sup = replace_virtual("function_supported", VSLOT(VT_GLES_CONTEXT, 0x378), FN_FUNCTION_SUPPORTED,
+	    my_function_supported, (void **)&orig_function_supported);
 	if (gl_function_values != NULL) {
-		orig_function_uniform = replace_virtual("function_uniform", VSLOT(VT_GLES_CONTEXT, 0x388), FN_FUNCTION_UNIFORM,
-		    my_function_uniform);
+		ok_uni = replace_virtual("function_uniform", VSLOT(VT_GLES_CONTEXT, 0x388), FN_FUNCTION_UNIFORM,
+		    my_function_uniform, (void **)&orig_function_uniform);
 	}
 	fprintf(stderr, "topaz-gl: GLESContext hooks: function_supported %s, function_uniform %s\n",
-	    orig_function_supported ? "on" : "OFF", orig_function_uniform ? "on" : "OFF");
+	    ok_sup ? "on" : "OFF", ok_uni ? "on" : "OFF");
 }
 
-/* Where a crash happened, printed to stderr (the console): image + offset + symbol. */
+/* Async-signal-safe crash dump using pre-recorded image base addresses. */
 static void
-topaz_where(const char *what, void *addr)
+record_image_base(const void *addr, uintptr_t *out)
 {
 	Dl_info info;
 
-	if (dladdr(addr, &info) && info.dli_fname != NULL) {
-		fprintf(stderr, "topaz-crash: %s %p = %s+0x%lx (%s)\n", what, addr, info.dli_fname,
-		    (unsigned long)((char *)addr - (char *)info.dli_fbase), info.dli_sname ? info.dli_sname : "?");
-	} else {
-		fprintf(stderr, "topaz-crash: %s %p (no image)\n", what, addr);
+	if (addr != NULL && dladdr(addr, &info) && info.dli_fbase != NULL) {
+		*out = (uintptr_t)info.dli_fbase;
 	}
+}
+
+static void
+write_all(const char *buf, size_t len)
+{
+	size_t off = 0;
+
+	while (off < len) {
+		ssize_t n = write(STDERR_FILENO, buf + off, len - off);
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		if (n <= 0) {
+			break;
+		}
+		off += (size_t)n;
+	}
+}
+
+static void
+write_str(const char *s)
+{
+	size_t len = 0;
+
+	while (s[len] != '\0') {
+		len++;
+	}
+	write_all(s, len);
+}
+
+static void
+write_hex(uintptr_t v)
+{
+	static const char hex[] = "0123456789abcdef";
+	char buf[2 + sizeof(uintptr_t) * 2];
+	size_t i = sizeof(buf);
+
+	if (v == 0) {
+		write_all("0x0", 3);
+		return;
+	}
+	while (v != 0) {
+		buf[--i] = hex[v & 0xf];
+		v >>= 4;
+	}
+	buf[--i] = 'x';
+	buf[--i] = '0';
+	write_all(buf + i, sizeof(buf) - i);
+}
+
+static void
+write_dec(int v)
+{
+	char buf[16];
+	size_t i = sizeof(buf);
+	unsigned u;
+
+	if (v < 0) {
+		write_all("-", 1);
+		u = (unsigned)(-(v + 1)) + 1u;
+	} else {
+		u = (unsigned)v;
+	}
+	if (u == 0) {
+		write_all("0", 1);
+		return;
+	}
+	while (u != 0) {
+		buf[--i] = (char)('0' + (u % 10));
+		u /= 10;
+	}
+	write_all(buf + i, sizeof(buf) - i);
+}
+
+static void
+topaz_where(const char *what, uintptr_t addr)
+{
+	write_str("topaz-crash: ");
+	write_str(what);
+	write_str(" ");
+	write_hex(addr);
+	if (crash_cache_base != 0 && addr >= crash_cache_base && addr - crash_cache_base < crash_cache_len) {
+		write_str(" (dsc unslid ");
+		write_hex(CACHE_BASE + (addr - crash_cache_base));
+		write_str(")");
+	}
+	write_str("\n");
 }
 
 static void
 topaz_crash(int sig, siginfo_t *si, void *uc_)
 {
 	ucontext_t *uc = (ucontext_t *)uc_;
-	void *frames[16];
-	int n;
+	struct sigaction dfl;
+	sigset_t mask;
 
-	fprintf(stderr, "topaz-crash: signal %d at address %p\n", sig, si ? si->si_addr : NULL);
+	write_str("topaz-crash: signal ");
+	write_dec(sig);
+	write_str(" at address ");
+	write_hex((uintptr_t)(si ? si->si_addr : NULL));
+	write_str("\n");
+	write_str("topaz-crash: bases inject=");
+	write_hex(crash_inject_base);
+	write_str(" gl=");
+	write_hex(crash_gl_base);
+	write_str(" osmesa=");
+	write_hex(crash_osmesa_base);
+	write_str(" dsc=");
+	write_hex(crash_cache_base);
+	write_str("\n");
 	if (uc != NULL && uc->uc_mcontext != NULL) {
-		topaz_where("pc", (void *)uc->uc_mcontext->__ss.__pc);
-		topaz_where("lr", (void *)uc->uc_mcontext->__ss.__lr);
+		topaz_where("pc", (uintptr_t)uc->uc_mcontext->__ss.__pc);
+		topaz_where("lr", (uintptr_t)uc->uc_mcontext->__ss.__lr);
+		topaz_where("sp", (uintptr_t)uc->uc_mcontext->__ss.__sp);
+		topaz_where("fp", (uintptr_t)uc->uc_mcontext->__ss.__fp);
 	}
-	n = backtrace(frames, 16);
-	for (int i = 0; i < n; i++) {
-		topaz_where("bt", frames[i]);
-	}
-	signal(sig, SIG_DFL);
+	memset(&dfl, 0, sizeof(dfl));
+	dfl.sa_handler = SIG_DFL;
+	sigemptyset(&dfl.sa_mask);
+	sigaction(sig, &dfl, NULL);
+	sigemptyset(&mask);
+	sigaddset(&mask, sig);
+	sigprocmask(SIG_UNBLOCK, &mask, NULL);
 	raise(sig);
 }
 
@@ -163,9 +310,12 @@ topaz_crash_handlers(void)
 	struct sigaction sa;
 	int sigs[] = { SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGTRAP, SIGFPE };
 
+	crash_cache_base = (uintptr_t)_dyld_get_shared_cache_range(&crash_cache_len);
+	record_image_base((const void *)(uintptr_t)&topaz_crash_handlers, &crash_inject_base);
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_sigaction = topaz_crash;
 	sa.sa_flags = SA_SIGINFO;
+	sigemptyset(&sa.sa_mask);
 	for (unsigned i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
 		sigaction(sigs[i], &sa, NULL);
 	}
@@ -215,8 +365,9 @@ topaz_inject(void)
 	const char *name = getprogname();
 	char args[1024] = "";
 	size_t size = sizeof(args) - 1;
-	io_service_t gpu;
+	io_service_t gpu = 0;
 	void *lib;
+	const char *err;
 
 	if (name != NULL && strncmp(name, "containermanagerd", 17) == 0) {
 		container_manager_fixes();
@@ -225,7 +376,7 @@ topaz_inject(void)
 	if (name == NULL || strcmp(name, "backboardd") != 0 || access(TOPAZ_GL, R_OK) != 0) {
 		return;
 	}
-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, " gl=0") != NULL) {
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && bootarg_has(args, "gl=0")) {
 		syslog(LOG_NOTICE, "topaz: gl=0: CoreAnimation keeps its software renderer");
 		return;
 	}
@@ -244,7 +395,12 @@ topaz_inject(void)
 	IOObjectRelease(gpu);
 	topaz_crash_handlers();
 	lib = dlopen(TOPAZ_GL, RTLD_NOW);
-	gl_hooks(lib);
-	fprintf(stderr, "topaz-crash: handlers set, GL %s\n", lib ? "loaded" : dlerror());
-	syslog(LOG_NOTICE, "topaz: %s %s", TOPAZ_GL, lib ? "loaded" : dlerror());
+	err = lib != NULL ? NULL : dlerror();
+	if (lib != NULL) {
+		record_image_base(dlsym(lib, "redwood_gl_function_refused"), &crash_gl_base);
+		record_image_base(dlsym(lib, "OSMesaCreateContextAttribs"), &crash_osmesa_base);
+		gl_hooks(lib);
+	}
+	fprintf(stderr, "topaz-crash: handlers set, GL %s\n", lib ? "loaded" : (err ? err : "unknown error"));
+	syslog(LOG_NOTICE, "topaz: %s %s", TOPAZ_GL, lib ? "loaded" : (err ? err : "unknown error"));
 }

@@ -10,6 +10,7 @@
  */
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -45,6 +46,10 @@ extern unsigned glGetError(void);
 struct redwood_gl {
 	OSMesaContext context;
 	unsigned char window[WINDOW * WINDOW * 4];
+	void (*image_target)(unsigned target, void *image);
+	int probed;
+	int software;
+	int warned_stale_err;
 };
 
 struct redwood_gl *
@@ -76,6 +81,9 @@ redwood_gl_make_current(struct redwood_gl *gl)
 void
 redwood_gl_destroy(struct redwood_gl *gl)
 {
+	if (gl == NULL) {
+		return;
+	}
 	OSMesaDestroyContext(gl->context);
 	free(gl);
 }
@@ -94,22 +102,32 @@ redwood_gl_library(void)
 int
 redwood_gl_surface_texture(struct redwood_gl *gl, uint32_t surface)
 {
-	static void (*image_target)(unsigned target, void *image);
-	static int asked, software;
-
-	(void)gl;
-	if (!asked) {
-		const char *renderer = (const char *)glGetString(GL_RENDERER);
-
-		asked = 1;
-		image_target = (void (*)(unsigned, void *))OSMesaGetProcAddress("glEGLImageTargetTexture2DOES");
-		software = renderer == NULL || strstr(renderer, "softpipe") != NULL || strstr(renderer, "llvmpipe") != NULL;
-	}
-	if (image_target == NULL || software) {
+	if (gl == NULL) {
 		return 0;
 	}
-	while (glGetError() != 0) {
+	if (!gl->probed) {
+		const char *renderer = (const char *)glGetString(GL_RENDERER);
+
+		if (renderer == NULL) {
+			return 0;
+		}
+		gl->probed = 1;
+		gl->image_target = (void (*)(unsigned, void *))OSMesaGetProcAddress("glEGLImageTargetTexture2DOES");
+		gl->software = strstr(renderer, "softpipe") != NULL || strstr(renderer, "llvmpipe") != NULL;
 	}
-	image_target(GL_TEXTURE_2D, (void *)(uintptr_t)surface);
+	if (gl->image_target == NULL || gl->software) {
+		return 0;
+	}
+	for (unsigned i = 0; i < 16; i++) {
+		unsigned err = glGetError();
+		if (err == 0) {
+			break;
+		}
+		if (!gl->warned_stale_err) {
+			gl->warned_stale_err = 1;
+			fprintf(stderr, "redwood-gl: stale GL error %#x before surface import\n", err);
+		}
+	}
+	gl->image_target(GL_TEXTURE_2D, (void *)(uintptr_t)surface);
 	return glGetError() == 0;
 }
