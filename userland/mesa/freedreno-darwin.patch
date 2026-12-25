@@ -364,9 +364,9 @@
 +   res = screen->resource_from_handle(screen, &templ, &handle, 0);
 +   if (!res) {
 +      fprintf(stderr, "osmesa_surface_resource(%u): resource_from_handle NULL errno=%d (%s) "
-+              "%ux%u bpr=%u off=%u size=%llu fmt=0x%x mod=0x%llx\n",
++              "%ux%u bpr=%u off=%u size=%llu fmt=0x%llx mod=0x%llx\n",
 +              surface, errno, strerror(errno), s.width, s.height, s.row_bytes, s.offset,
-+              (unsigned long long)s.size, handle.format, (unsigned long long)handle.modifier);
++              (unsigned long long)s.size, (unsigned long long)handle.format, (unsigned long long)handle.modifier);
 +   }
 +   return res;
 +#else
