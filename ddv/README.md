@@ -74,7 +74,7 @@ they apply to the Nokia.
    `tools/review-changes.py` (it prints the corrected `@@` header).
 2. **Patch numbering.** The workflow runs `rm -f dxb/patches/014*.patch dxb/patches/015*.patch
    dxb/patches/09*.patch` *after* copying ours. A patch numbered 0140-0159 (or named 09xx) is
-   silently deleted from the build. Next free number: **0164**.
+   silently deleted from the build. Next free number: **0190**.
 3. **`sweet-shell.c`** is a static freestanding Mach-O; `sign_macho.py` asserts `__DATA` and
    `__DATA_CONST` `vmsize == 0`. No non-const globals/statics; use stack or runtime
    allocation. No libc. `tools/review-changes.py` checks this by compiling with clang `-S`.
@@ -89,7 +89,7 @@ they apply to the Nokia.
    without writing, so HFS journal init gets past the read-only driver. Anything that writes to
    `/dev/disk0*` believes it succeeded. Recommendation (not done): gate it behind a sysctl or
    boot-arg defaulting to off (return `EROFS`).
-7. Preserve the GPT backups (`~/nokia72-xnu/gpt-{head,tail}-backup.bin`) and `ios16-root.img`.
+7. Preserve the GPT backups (`~/nokia72-xnu/gpt-{head,tail}-backup.bin`) and `ios16-root-rgpu.img` (run `sudo fsck.hfsplus -fy` before `img2simg` after any Linux `rw,force` mount).
    Confirm every destructive step with the user.
 
 ## 5. What happened on 2026-12-15 (so you do not redo it)
