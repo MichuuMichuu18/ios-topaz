@@ -24,7 +24,7 @@ diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
  
  struct ddv_gpu_bo_info {
  	uint32_t handle;
-@@ -579,48 +579,68 @@
+@@ -579,47 +579,72 @@
  	}
  	case RGPU_SEL_MSM_GEM_SUBMIT: {
  		struct rgpu_drm_msm_gem_submit s;
