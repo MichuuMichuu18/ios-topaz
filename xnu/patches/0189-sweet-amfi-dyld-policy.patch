@@ -1,0 +1,81 @@
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -305,6 +305,69 @@
+ 	}
+ }
+ 
++/*
++ * Policy "AMFI": dyld calls __mac_syscall("AMFI", 0x5a, arg) from
++ * _amfi_check_dyld_policy_self() to decide which DYLD_* variables survive
++ * process setup (arg = { uint64_t input_flags; user_addr_t output_flags }).
++ * Without a policy named "AMFI", __mac_syscall fails with ENOPOLICY, dyld
++ * treats output_flags as 0, and pruneEnvVars() silently strips
++ * DYLD_INSERT_LIBRARIES. Returning 0xff enables bits 0..7 (matching HackiOS).
++ */
++struct sweet_amfi_dyld_policy_arg {
++	uint64_t    input_flags;
++	user_addr_t output_flags;
++};
++
++static uint64_t sweet_amfi_ops_seen[2];
++
++static int
++sweet_amfi_policy_syscall(struct proc *p, int call, user_addr_t arg)
++{
++	if (call >= 0 && call < 128) {
++		uint64_t bit = 1ULL << (call & 63);
++		int idx = call >> 6;
++		if (!(sweet_amfi_ops_seen[idx] & bit)) {
++			sweet_amfi_ops_seen[idx] |= bit;
++			char name[32];
++			proc_name(proc_pid(p), name, sizeof(name));
++			printf("SWEET AMFI: %s op %#x\n", name, call);
++		}
++	}
++	switch (call) {
++	case 0x5a: { /* amfi_check_dyld_policy_self */
++		struct sweet_amfi_dyld_policy_arg req;
++		uint64_t out = 0xff;
++		int err;
++
++		if (arg == 0) {
++			return EINVAL;
++		}
++		err = copyin(arg, &req, sizeof(req));
++		if (err != 0) {
++			return err;
++		}
++		if (req.output_flags == 0) {
++			return EINVAL;
++		}
++		return copyout(&out, req.output_flags, sizeof(out));
++	}
++	default:
++		return ENOTSUP;
++	}
++}
++
++static const struct mac_policy_ops sweet_amfi_syscall_mac_ops = {
++	.mpo_policy_syscall = sweet_amfi_policy_syscall,
++};
++
++static struct mac_policy_conf sweet_amfi_syscall_mac_conf = {
++	.mpc_name = "AMFI",
++	.mpc_fullname = "SWEET AMFI syscall stand-in",
++	.mpc_ops = &sweet_amfi_syscall_mac_ops,
++};
++
++static mac_policy_handle_t sweet_amfi_syscall_mac_handle;
++
+ static const struct mac_policy_ops sweet_amfi_mac_ops = {
+ 	.mpo_vnode_check_signature = sweet_amfi_vnode_check_signature,
+ };
+@@ -379,5 +442,8 @@
+ 	error = mac_policy_register(&sweet_sandbox_mac_conf, &sweet_sandbox_mac_handle, NULL);
+ 	printf("SWEET Sandbox: permissive policy %s (%d)\n",
+ 	    error ? "NOT registered" : "registered", error);
++	error = mac_policy_register(&sweet_amfi_syscall_mac_conf, &sweet_amfi_syscall_mac_handle, NULL);
++	printf("SWEET AMFI: syscall policy %s (%d)\n",
++	    error ? "NOT registered" : "registered", error);
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
