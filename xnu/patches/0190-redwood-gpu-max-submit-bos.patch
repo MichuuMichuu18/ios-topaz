@@ -1,0 +1,116 @@
+From: ddv-xnu <ddv@local>
+Subject: [PATCH] ddv-0190: heap-allocate submit BO/cmd arrays and raise limits
+
+CoreAnimation composite frames submit more than 64 BOs (observed 66 BOs),
+causing RGPU_SEL_MSM_GEM_SUBMIT to return kIOReturnBadArgument (-22) and
+triggering a NULL dereference in libOSMesa.
+
+Raise DDV_GPU_MAX_SUBMIT_BOS to 512u and DDV_GPU_MAX_SUBMIT_CMDS to 32u,
+and heap-allocate the temporary BO/cmd arrays via IOMalloc/IOFree to avoid
+blowing the kernel stack.
+
+---
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -35,8 +35,8 @@
+ #define DDV_GPU_HIGHEST_BANK_BIT    14u
+ #define DDV_GPU_IOVA_BASE           0x40000000ull
+ #define DDV_GPU_IOVA_SIZE           0x10000000ull
+-#define DDV_GPU_MAX_SUBMIT_BOS      64u
+-#define DDV_GPU_MAX_SUBMIT_CMDS     16u
++#define DDV_GPU_MAX_SUBMIT_BOS      512u
++#define DDV_GPU_MAX_SUBMIT_CMDS     32u
+ 
+ struct ddv_gpu_bo_info {
+ 	uint32_t handle;
+@@ -579,48 +579,68 @@
+ 	}
+ 	case RGPU_SEL_MSM_GEM_SUBMIT: {
+ 		struct rgpu_drm_msm_gem_submit s;
+-		struct rgpu_drm_msm_gem_submit_bo ubos[DDV_GPU_MAX_SUBMIT_BOS];
+-		struct rgpu_drm_msm_gem_submit_cmd ucmds[DDV_GPU_MAX_SUBMIT_CMDS];
+-		struct ddv_gpu_submit_bo kbos[DDV_GPU_MAX_SUBMIT_BOS];
+-		struct ddv_gpu_submit_cmd kcmds[DDV_GPU_MAX_SUBMIT_CMDS];
++		struct rgpu_drm_msm_gem_submit_bo *ubos = NULL;
++		struct rgpu_drm_msm_gem_submit_cmd *ucmds = NULL;
++		struct ddv_gpu_submit_bo *kbos = NULL;
++		struct ddv_gpu_submit_cmd *kcmds = NULL;
++		size_t ubos_sz, ucmds_sz, kbos_sz, kcmds_sz;
+ 		uint32_t i, fence = 0u;
++		IOReturn ret = kIOReturnSuccess;
+ 
+ 		if (!rgpu_in(args, &s, (uint32_t)sizeof(s))) {
+ 			return kIOReturnBadArgument;
+ 		}
+ 		if (s.nr_bos == 0u || s.nr_bos > DDV_GPU_MAX_SUBMIT_BOS ||
+ 		    s.nr_cmds == 0u || s.nr_cmds > DDV_GPU_MAX_SUBMIT_CMDS) {
+ 			return kIOReturnBadArgument;
+ 		}
+-		int err = rgpu_copy_user(fTask, s.bos, ubos,
+-		    (size_t)s.nr_bos * sizeof(ubos[0]), false);
+-		if (err != 0) {
+-			return rgpu_errno_to_ioret(err);
++		ubos_sz = (size_t)s.nr_bos * sizeof(*ubos);
++		ucmds_sz = (size_t)s.nr_cmds * sizeof(*ucmds);
++		kbos_sz = (size_t)s.nr_bos * sizeof(*kbos);
++		kcmds_sz = (size_t)s.nr_cmds * sizeof(*kcmds);
++
++		ubos = (struct rgpu_drm_msm_gem_submit_bo *)IOMalloc(ubos_sz);
++		ucmds = (struct rgpu_drm_msm_gem_submit_cmd *)IOMalloc(ucmds_sz);
++		kbos = (struct ddv_gpu_submit_bo *)IOMalloc(kbos_sz);
++		kcmds = (struct ddv_gpu_submit_cmd *)IOMalloc(kcmds_sz);
++		if (ubos == NULL || ucmds == NULL || kbos == NULL || kcmds == NULL) {
++			ret = kIOReturnNoMemory;
++			goto submit_out;
+ 		}
+-		err = rgpu_copy_user(fTask, s.cmds, ucmds,
+-		    (size_t)s.nr_cmds * sizeof(ucmds[0]), false);
+-		if (err != 0) {
+-			return rgpu_errno_to_ioret(err);
++		int err = rgpu_copy_user(fTask, s.bos, ubos, ubos_sz, false);
++		if (err != 0) {
++			ret = rgpu_errno_to_ioret(err);
++			goto submit_out;
++		}
++		err = rgpu_copy_user(fTask, s.cmds, ucmds, ucmds_sz, false);
++		if (err != 0) {
++			ret = rgpu_errno_to_ioret(err);
++			goto submit_out;
+ 		}
+ 		for (i = 0u; i < s.nr_bos; i++) {
+ 			kbos[i].flags = ubos[i].flags;
+ 			kbos[i].handle = ubos[i].handle;
+ 			kbos[i].presumed = ubos[i].presumed;
+ 		}
+ 		for (i = 0u; i < s.nr_cmds; i++) {
+ 			kcmds[i].type = ucmds[i].type;
+ 			kcmds[i].submit_idx = ucmds[i].submit_idx;
+ 			kcmds[i].submit_offset = ucmds[i].submit_offset;
+ 			kcmds[i].size = ucmds[i].size;
+ 		}
+ 		err = ddv_gpu_submit(owner, s.queueid, kbos, s.nr_bos,
+ 		    kcmds, s.nr_cmds, &fence);
+ 		if (err != 0) {
+-			return rgpu_errno_to_ioret(err);
++			ret = rgpu_errno_to_ioret(err);
++			goto submit_out;
+ 		}
+ 		for (i = 0u; i < s.nr_bos; i++) {
+ 			ubos[i].presumed = kbos[i].presumed;
+ 		}
+-		(void)rgpu_copy_user(fTask, s.bos, ubos,
+-		    (size_t)s.nr_bos * sizeof(ubos[0]), true);
++		(void)rgpu_copy_user(fTask, s.bos, ubos, ubos_sz, true);
+ 		s.fence = fence;
+ 		s.fence_fd = -1;
+ 		rgpu_out(args, &s, (uint32_t)sizeof(s));
+-		return kIOReturnSuccess;
++	submit_out:
++		if (kcmds != NULL) IOFree(kcmds, kcmds_sz);
++		if (kbos != NULL) IOFree(kbos, kbos_sz);
++		if (ucmds != NULL) IOFree(ucmds, ucmds_sz);
++		if (ubos != NULL) IOFree(ubos, ubos_sz);
++		return ret;
+ 	}
+ 	case RGPU_SEL_MSM_WAIT_FENCE: {
