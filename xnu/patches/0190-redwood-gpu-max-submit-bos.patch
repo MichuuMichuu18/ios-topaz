@@ -1,19 +1,237 @@
 From: ddv-xnu <ddv@local>
-Subject: [PATCH] ddv-0190: heap-allocate submit BO/cmd arrays and raise limits
+Subject: [PATCH] ddv-0190: heap-allocate submit arrays and raise BO/cmd limits
 
 CoreAnimation composite frames submit more than 64 BOs (observed 66 BOs),
-causing RGPU_SEL_MSM_GEM_SUBMIT to return kIOReturnBadArgument (-22) and
-triggering a NULL dereference in libOSMesa.
+causing GEM_SUBMIT to fail with EINVAL (-22) in both RedwoodGPU and
+ddv_gpu_submit() and triggering a NULL dereference in libOSMesa.
 
-Raise DDV_GPU_MAX_SUBMIT_BOS to 512u and DDV_GPU_MAX_SUBMIT_CMDS to 32u,
-and heap-allocate the temporary BO/cmd arrays via IOMalloc/IOFree to avoid
-blowing the kernel stack.
+Raise DDV_GPU_MAX_SUBMIT_BOS to 512u and DDV_GPU_MAX_SUBMIT_CMDS to 32u
+across ddv_gpu_core.h and RedwoodGPU.cpp, and heap-allocate the submit
+arrays in ddv_gpu_core.c (uint32_t g_bos indices via kalloc_data),
+ddv_gpu_cdev.c (kalloc_data), and RedwoodGPU.cpp (IOMallocData) to keep
+kernel stack usage flat.
 
 ---
+diff --git a/bsd/dev/ddv_gpu_cdev.c b/bsd/dev/ddv_gpu_cdev.c
+index 86de82c..147d7f0 100644
+--- a/bsd/dev/ddv_gpu_cdev.c
++++ b/bsd/dev/ddv_gpu_cdev.c
+@@ -11,6 +11,7 @@
+ #include <sys/errno.h>
+ #include <sys/proc.h>
+ #include <miscfs/devfs/devfs.h>
++#include <kern/kalloc.h>
+ #include <dev/ddv_gpu_core.h>
+ 
+ #ifdef ARM64_BOARD_CONFIG_SWEET
+@@ -321,26 +322,38 @@ ddv_gpu_cdev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data,
+ 	}
+ 	case DRM_IOCTL_MSM_GEM_SUBMIT: {
+ 		struct drm_msm_gem_submit *s = (struct drm_msm_gem_submit *)data;
+-		struct drm_msm_gem_submit_bo ubos[DDV_GPU_MAX_SUBMIT_BOS];
+-		struct drm_msm_gem_submit_cmd ucmds[DDV_GPU_MAX_SUBMIT_CMDS];
+-		struct ddv_gpu_submit_bo kbos[DDV_GPU_MAX_SUBMIT_BOS];
+-		struct ddv_gpu_submit_cmd kcmds[DDV_GPU_MAX_SUBMIT_CMDS];
++		struct drm_msm_gem_submit_bo *ubos = NULL;
++		struct drm_msm_gem_submit_cmd *ucmds = NULL;
++		struct ddv_gpu_submit_bo *kbos = NULL;
++		struct ddv_gpu_submit_cmd *kcmds = NULL;
++		size_t ubos_sz, ucmds_sz, kbos_sz, kcmds_sz;
+ 		uint32_t i, fence = 0u;
+-		int err;
++		int err = 0;
+ 
+ 		if (s->nr_bos == 0u || s->nr_bos > DDV_GPU_MAX_SUBMIT_BOS ||
+ 		    s->nr_cmds == 0u || s->nr_cmds > DDV_GPU_MAX_SUBMIT_CMDS) {
+ 			return EINVAL;
+ 		}
+-		err = copyin((user_addr_t)s->bos, ubos,
+-		    (size_t)s->nr_bos * sizeof(ubos[0]));
++		ubos_sz = (size_t)s->nr_bos * sizeof(*ubos);
++		ucmds_sz = (size_t)s->nr_cmds * sizeof(*ucmds);
++		kbos_sz = (size_t)s->nr_bos * sizeof(*kbos);
++		kcmds_sz = (size_t)s->nr_cmds * sizeof(*kcmds);
++
++		ubos = (struct drm_msm_gem_submit_bo *)kalloc_data((vm_size_t)ubos_sz, Z_WAITOK);
++		ucmds = (struct drm_msm_gem_submit_cmd *)kalloc_data((vm_size_t)ucmds_sz, Z_WAITOK);
++		kbos = (struct ddv_gpu_submit_bo *)kalloc_data((vm_size_t)kbos_sz, Z_WAITOK);
++		kcmds = (struct ddv_gpu_submit_cmd *)kalloc_data((vm_size_t)kcmds_sz, Z_WAITOK);
++		if (ubos == NULL || ucmds == NULL || kbos == NULL || kcmds == NULL) {
++			err = ENOMEM;
++			goto submit_out;
++		}
++		err = copyin((user_addr_t)s->bos, ubos, ubos_sz);
+ 		if (err != 0) {
+-			return err;
++			goto submit_out;
+ 		}
+-		err = copyin((user_addr_t)s->cmds, ucmds,
+-		    (size_t)s->nr_cmds * sizeof(ucmds[0]));
++		err = copyin((user_addr_t)s->cmds, ucmds, ucmds_sz);
+ 		if (err != 0) {
+-			return err;
++			goto submit_out;
+ 		}
+ 		for (i = 0u; i < s->nr_bos; i++) {
+ 			kbos[i].flags = ubos[i].flags;
+@@ -356,16 +369,28 @@ ddv_gpu_cdev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data,
+ 		err = ddv_gpu_submit(owner, s->queueid, kbos, s->nr_bos,
+ 		    kcmds, s->nr_cmds, &fence);
+ 		if (err != 0) {
+-			return err;
++			goto submit_out;
+ 		}
+ 		for (i = 0u; i < s->nr_bos; i++) {
+ 			ubos[i].presumed = kbos[i].presumed;
+ 		}
+-		(void)copyout(ubos, (user_addr_t)s->bos,
+-		    (size_t)s->nr_bos * sizeof(ubos[0]));
++		(void)copyout(ubos, (user_addr_t)s->bos, ubos_sz);
+ 		s->fence = fence;
+ 		s->fence_fd = -1;
+-		return 0;
++	submit_out:
++		if (kcmds != NULL) {
++			kfree_data(kcmds, (vm_size_t)kcmds_sz);
++		}
++		if (kbos != NULL) {
++			kfree_data(kbos, (vm_size_t)kbos_sz);
++		}
++		if (ucmds != NULL) {
++			kfree_data(ucmds, (vm_size_t)ucmds_sz);
++		}
++		if (ubos != NULL) {
++			kfree_data(ubos, (vm_size_t)ubos_sz);
++		}
++		return err;
+ 	}
+ 	case DRM_IOCTL_MSM_WAIT_FENCE: {
+ 		struct drm_msm_wait_fence *a = (struct drm_msm_wait_fence *)data;
+diff --git a/bsd/dev/ddv_gpu_core.c b/bsd/dev/ddv_gpu_core.c
+index c46a2dc..534e801 100644
+--- a/bsd/dev/ddv_gpu_core.c
++++ b/bsd/dev/ddv_gpu_core.c
+@@ -1226,43 +1226,51 @@ ddv_gpu_submit(uint64_t owner, uint32_t queue_id __unused,
+     const struct ddv_gpu_submit_cmd *cmds, uint32_t nr_cmds,
+     uint32_t *fence_out)
+ {
+-	struct ddv_bo *bptrs[DDV_GPU_MAX_SUBMIT_BOS];
++	uint32_t *bidxs = NULL;
++	size_t bidxs_sz;
+ 	uint32_t i, need, start_wptr, fence;
+ 	uint64_t fence_pa;
+-	int err;
++	int err = 0;
+ 
+ 	if (!g_ready || fence_out == NULL ||
+ 	    nr_bos == 0u || nr_bos > DDV_GPU_MAX_SUBMIT_BOS ||
+ 	    nr_cmds == 0u || nr_cmds > DDV_GPU_MAX_SUBMIT_CMDS) {
+ 		return EINVAL;
+ 	}
++	bidxs_sz = (size_t)nr_bos * sizeof(*bidxs);
++	bidxs = (uint32_t *)kalloc_data((vm_size_t)bidxs_sz, Z_WAITOK);
++	if (bidxs == NULL) {
++		return ENOMEM;
++	}
+ 	lck_mtx_lock(&ddv_gpu_mtx);
+ 	for (i = 0u; i < nr_bos; i++) {
+-		bptrs[i] = ddv_bo_find_locked(owner, bos[i].handle);
+-		if (bptrs[i] == NULL || bptrs[i]->zombie) {
+-			lck_mtx_unlock(&ddv_gpu_mtx);
+-			return ENOENT;
++		struct ddv_bo *bo = ddv_bo_find_locked(owner, bos[i].handle);
++		if (bo == NULL || bo->zombie) {
++			err = ENOENT;
++			goto out_unlock;
+ 		}
+-		bos[i].presumed = bptrs[i]->iova;
++		bidxs[i] = (uint32_t)(bo - g_bos);
++		bos[i].presumed = bo->iova;
+ 	}
+ 	for (i = 0u; i < nr_cmds; i++) {
+ 		struct ddv_bo *cbo;
+ 		if (cmds[i].submit_idx >= nr_bos || cmds[i].size == 0u ||
+ 		    (cmds[i].size & 3u) != 0u || (cmds[i].submit_offset & 3u) != 0u) {
+-			lck_mtx_unlock(&ddv_gpu_mtx);
+-			return EINVAL;
++			err = EINVAL;
++			goto out_unlock;
+ 		}
+-		cbo = bptrs[cmds[i].submit_idx];
++		cbo = &g_bos[bidxs[cmds[i].submit_idx]];
+ 		if ((uint64_t)cmds[i].submit_offset > cbo->size ||
+ 		    (uint64_t)cmds[i].size > cbo->size - (uint64_t)cmds[i].submit_offset) {
+-			lck_mtx_unlock(&ddv_gpu_mtx);
+-			return EINVAL;
++			err = EINVAL;
++			goto out_unlock;
+ 		}
+ 	}
+ 	/* Clean all referenced BOs before handing them to the GPU */
+ 	for (i = 0u; i < nr_bos; i++) {
+-		if (bptrs[i]->va != NULL) {
+-			ddv_dcache_clean(bptrs[i]->va, bptrs[i]->alloc_size);
++		struct ddv_bo *bo = &g_bos[bidxs[i]];
++		if (bo->va != NULL) {
++			ddv_dcache_clean(bo->va, bo->alloc_size);
+ 		}
+ 	}
+ 
+@@ -1270,8 +1278,7 @@ ddv_gpu_submit(uint64_t owner, uint32_t queue_id __unused,
+ 	need = nr_cmds * 4u + 7u;
+ 	err = ddv_rb_reserve_locked(need);
+ 	if (err != 0) {
+-		lck_mtx_unlock(&ddv_gpu_mtx);
+-		return err;
++		goto out_unlock;
+ 	}
+ 
+ 	start_wptr = g_wptr;
+@@ -1282,7 +1289,7 @@ ddv_gpu_submit(uint64_t owner, uint32_t queue_id __unused,
+ 	fence_pa = g_scratch_pa + DDV_CORE_FENCE_OFF;
+ 
+ 	for (i = 0u; i < nr_cmds; i++) {
+-		uint64_t ib_iova = bptrs[cmds[i].submit_idx]->iova + cmds[i].submit_offset;
++		uint64_t ib_iova = g_bos[bidxs[cmds[i].submit_idx]].iova + cmds[i].submit_offset;
+ 		g_rb[g_wptr++] = ddv_type7(CP_INDIRECT_BUFFER_PFE, 3u);
+ 		g_rb[g_wptr++] = (uint32_t)(ib_iova & 0xffffffffull);
+ 		g_rb[g_wptr++] = (uint32_t)(ib_iova >> 32);
+@@ -1304,11 +1311,13 @@ ddv_gpu_submit(uint64_t owner, uint32_t queue_id __unused,
+ 	ddv_mb();
+ 
+ 	for (i = 0u; i < nr_bos; i++) {
+-		bptrs[i]->last_fence = fence;
++		g_bos[bidxs[i]].last_fence = fence;
+ 	}
+ 	*fence_out = fence;
++out_unlock:
+ 	lck_mtx_unlock(&ddv_gpu_mtx);
+-	return 0;
++	kfree_data(bidxs, (vm_size_t)bidxs_sz);
++	return err;
+ }
+ 
+ int
+diff --git a/bsd/dev/ddv_gpu_core.h b/bsd/dev/ddv_gpu_core.h
+index 3de5dcb..c0d770e 100644
+--- a/bsd/dev/ddv_gpu_core.h
++++ b/bsd/dev/ddv_gpu_core.h
+@@ -16,8 +16,8 @@
+ #define DDV_GPU_MAX_BOS             128u
+ #define DDV_GPU_MAX_QUEUES          16u
+ #define DDV_GPU_MAX_BO_SIZE         (64ull * 1024ull * 1024ull)
+-#define DDV_GPU_MAX_SUBMIT_BOS      64u
+-#define DDV_GPU_MAX_SUBMIT_CMDS     16u
++#define DDV_GPU_MAX_SUBMIT_BOS      512u
++#define DDV_GPU_MAX_SUBMIT_CMDS     32u
+ 
+ struct ddv_gpu_bo_info {
+ 	uint32_t handle;
 diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 41de122..f5aebe4 100644
 --- a/iokit/Kernel/arm/RedwoodGPU.cpp
 +++ b/iokit/Kernel/arm/RedwoodGPU.cpp
-@@ -35,8 +35,8 @@
+@@ -39,8 +39,8 @@ extern "C" {
  #define DDV_GPU_HIGHEST_BANK_BIT    14u
  #define DDV_GPU_IOVA_BASE           0x40000000ull
  #define DDV_GPU_IOVA_SIZE           0x10000000ull
@@ -24,7 +242,7 @@ diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
  
  struct ddv_gpu_bo_info {
  	uint32_t handle;
-@@ -579,47 +579,72 @@
+@@ -788,11 +788,14 @@ RedwoodGPUUserClient::externalMethodImpl(uint32_t selector,
  	}
  	case RGPU_SEL_MSM_GEM_SUBMIT: {
  		struct rgpu_drm_msm_gem_submit s;
@@ -38,57 +256,47 @@ diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
 +		struct ddv_gpu_submit_cmd *kcmds = NULL;
 +		size_t ubos_sz, ucmds_sz, kbos_sz, kcmds_sz;
  		uint32_t i, fence = 0u;
++		int err = 0;
 +		IOReturn ret = kIOReturnSuccess;
  
  		if (!rgpu_in(args, &s, (uint32_t)sizeof(s))) {
  			return kIOReturnBadArgument;
- 		}
- 		if (s.nr_bos == 0u || s.nr_bos > DDV_GPU_MAX_SUBMIT_BOS ||
+@@ -801,15 +804,28 @@ RedwoodGPUUserClient::externalMethodImpl(uint32_t selector,
  		    s.nr_cmds == 0u || s.nr_cmds > DDV_GPU_MAX_SUBMIT_CMDS) {
  			return kIOReturnBadArgument;
  		}
 -		int err = rgpu_copy_user(fTask, s.bos, ubos,
 -		    (size_t)s.nr_bos * sizeof(ubos[0]), false);
--		if (err != 0) {
--			return rgpu_errno_to_ioret(err);
 +		ubos_sz = (size_t)s.nr_bos * sizeof(*ubos);
 +		ucmds_sz = (size_t)s.nr_cmds * sizeof(*ucmds);
 +		kbos_sz = (size_t)s.nr_bos * sizeof(*kbos);
 +		kcmds_sz = (size_t)s.nr_cmds * sizeof(*kcmds);
 +
-+		ubos = (struct rgpu_drm_msm_gem_submit_bo *)IOMalloc(ubos_sz);
-+		ucmds = (struct rgpu_drm_msm_gem_submit_cmd *)IOMalloc(ucmds_sz);
-+		kbos = (struct ddv_gpu_submit_bo *)IOMalloc(kbos_sz);
-+		kcmds = (struct ddv_gpu_submit_cmd *)IOMalloc(kcmds_sz);
++		ubos = (struct rgpu_drm_msm_gem_submit_bo *)IOMallocData((vm_size_t)ubos_sz);
++		ucmds = (struct rgpu_drm_msm_gem_submit_cmd *)IOMallocData((vm_size_t)ucmds_sz);
++		kbos = (struct ddv_gpu_submit_bo *)IOMallocData((vm_size_t)kbos_sz);
++		kcmds = (struct ddv_gpu_submit_cmd *)IOMallocData((vm_size_t)kcmds_sz);
 +		if (ubos == NULL || ucmds == NULL || kbos == NULL || kcmds == NULL) {
 +			ret = kIOReturnNoMemory;
++			goto submit_out;
++		}
++		err = rgpu_copy_user(fTask, s.bos, ubos, ubos_sz, false);
+ 		if (err != 0) {
+-			return rgpu_errno_to_ioret(err);
++			ret = rgpu_errno_to_ioret(err);
 +			goto submit_out;
  		}
 -		err = rgpu_copy_user(fTask, s.cmds, ucmds,
 -		    (size_t)s.nr_cmds * sizeof(ucmds[0]), false);
--		if (err != 0) {
--			return rgpu_errno_to_ioret(err);
-+		int err = rgpu_copy_user(fTask, s.bos, ubos, ubos_sz, false);
-+		if (err != 0) {
-+			ret = rgpu_errno_to_ioret(err);
-+			goto submit_out;
-+		}
 +		err = rgpu_copy_user(fTask, s.cmds, ucmds, ucmds_sz, false);
-+		if (err != 0) {
+ 		if (err != 0) {
+-			return rgpu_errno_to_ioret(err);
 +			ret = rgpu_errno_to_ioret(err);
 +			goto submit_out;
  		}
  		for (i = 0u; i < s.nr_bos; i++) {
  			kbos[i].flags = ubos[i].flags;
- 			kbos[i].handle = ubos[i].handle;
- 			kbos[i].presumed = ubos[i].presumed;
- 		}
- 		for (i = 0u; i < s.nr_cmds; i++) {
- 			kcmds[i].type = ucmds[i].type;
- 			kcmds[i].submit_idx = ucmds[i].submit_idx;
- 			kcmds[i].submit_offset = ucmds[i].submit_offset;
- 			kcmds[i].size = ucmds[i].size;
- 		}
+@@ -825,17 +841,30 @@ RedwoodGPUUserClient::externalMethodImpl(uint32_t selector,
  		err = ddv_gpu_submit(owner, s.queueid, kbos, s.nr_bos,
  		    kcmds, s.nr_cmds, &fence);
  		if (err != 0) {
@@ -107,10 +315,19 @@ diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
  		rgpu_out(args, &s, (uint32_t)sizeof(s));
 -		return kIOReturnSuccess;
 +	submit_out:
-+		if (kcmds != NULL) IOFree(kcmds, kcmds_sz);
-+		if (kbos != NULL) IOFree(kbos, kbos_sz);
-+		if (ucmds != NULL) IOFree(ucmds, ucmds_sz);
-+		if (ubos != NULL) IOFree(ubos, ubos_sz);
++		if (kcmds != NULL) {
++			IOFreeData(kcmds, (vm_size_t)kcmds_sz);
++		}
++		if (kbos != NULL) {
++			IOFreeData(kbos, (vm_size_t)kbos_sz);
++		}
++		if (ucmds != NULL) {
++			IOFreeData(ucmds, (vm_size_t)ucmds_sz);
++		}
++		if (ubos != NULL) {
++			IOFreeData(ubos, (vm_size_t)ubos_sz);
++		}
 +		return ret;
  	}
  	case RGPU_SEL_MSM_WAIT_FENCE: {
+ 		struct rgpu_drm_msm_wait_fence a;
