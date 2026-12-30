@@ -70,6 +70,8 @@ call(unsigned number, void *data, size_t size)
 		return ENOENT;
 	case kIOReturnUnsupported:
 		return ENOSYS;
+	case kIOReturnNoSpace:
+		return ENOSPC;
 	default:
 		return EIO;
 	}

@@ -1,0 +1,195 @@
+From: ddv-xnu <ddv@local>
+Subject: [PATCH] ddv-0191: raise DDV_GPU_MAX_BOS to 1024 and log BO alloc failures
+
+Raise DDV_GPU_MAX_BOS from 128u to 1024u (matching 0190 raising
+DDV_GPU_MAX_SUBMIT_BOS to 512u) and DDV_MAX_FREE_RANGES from 512u to
+2048u. Log every silent failure path in ddv_gpu_bo_alloc(),
+ddv_gpu_bo_import(), and rgpu_bo_alloc_mappable(), and map ENOSPC to
+kIOReturnNoSpace in RedwoodGPU.
+
+diff --git a/bsd/dev/ddv_gpu_core.h b/bsd/dev/ddv_gpu_core.h
+--- a/bsd/dev/ddv_gpu_core.h
++++ b/bsd/dev/ddv_gpu_core.h
+@@ -13,7 +13,7 @@
+ #define DDV_GPU_IOVA_BASE           0x40000000ull
+ #define DDV_GPU_IOVA_SIZE           0x10000000ull /* 256 MiB */
+ 
+-#define DDV_GPU_MAX_BOS             128u
++#define DDV_GPU_MAX_BOS             1024u
+ #define DDV_GPU_MAX_QUEUES          16u
+ #define DDV_GPU_MAX_BO_SIZE         (64ull * 1024ull * 1024ull)
+ #define DDV_GPU_MAX_SUBMIT_BOS      512u
+diff --git a/bsd/dev/ddv_gpu_core.c b/bsd/dev/ddv_gpu_core.c
+--- a/bsd/dev/ddv_gpu_core.c
++++ b/bsd/dev/ddv_gpu_core.c
+@@ -82,7 +82,7 @@
+ 
+ #define DDV_MAX_L2_HI               4u
+ #define DDV_MAX_L3_GEM              128u /* 128 * 2 MiB = 256 MiB */
+-#define DDV_MAX_FREE_RANGES         512u
++#define DDV_MAX_FREE_RANGES         2048u
+ #define DDV_SPURIOUS_STORM_LIMIT    64u
+ 
+ struct ddv_iova_range {
+@@ -681,18 +681,27 @@
+ 	int err;
+ 
+ 	if (!g_ready || handle_out == NULL || size == 0ull || size > DDV_GPU_MAX_BO_SIZE) {
++		printf("DDV GPU BO_ALLOC FAIL [invalid]: ready=%d out=%p sz=%llu flags=%#x\n",
++		    g_ready, (void *)handle_out, (unsigned long long)size, flags);
+ 		return EINVAL;
+ 	}
+ 	/* XNU arm64 PAGE_SIZE is 16 KiB; round so allocations stay >= 4 KiB aligned */
+ 	alloc_sz = (size + 0x3fffull) & ~0x3fffull;
+ 	if (alloc_sz == 0ull || alloc_sz > DDV_GPU_MAX_BO_SIZE) {
++		printf("DDV GPU BO_ALLOC FAIL [alloc_sz]: sz=%llu alloc=%llu\n",
++		    (unsigned long long)size, (unsigned long long)alloc_sz);
+ 		return EINVAL;
+ 	}
+ 	va = rgpu_bo_alloc_mappable(alloc_sz, &md);
+ 	if (va == NULL || md == NULL) {
++		printf("DDV GPU BO_ALLOC FAIL [mappable]: owner=%#llx sz=%llu alloc=%llu va=%p md=%p\n",
++		    (unsigned long long)owner, (unsigned long long)size,
++		    (unsigned long long)alloc_sz, va, md);
+ 		return ENOMEM;
+ 	}
+ 	if (((uintptr_t)va & 0xfffull) != 0ull) {
++		printf("DDV GPU BO_ALLOC FAIL [align]: owner=%#llx alloc=%llu va=%p\n",
++		    (unsigned long long)owner, (unsigned long long)alloc_sz, va);
+ 		rgpu_bo_free_mappable(md);
+ 		return ENOMEM;
+ 	}
+@@ -707,13 +716,38 @@
+ 		}
+ 	}
+ 	if (i >= DDV_GPU_MAX_BOS) {
+-		lck_mtx_unlock(&ddv_gpu_mtx);
++		uint32_t k, zombies = 0u, held = 0u, nfree_snap = g_nfree;
++		for (k = 0u; k < DDV_GPU_MAX_BOS; k++) {
++			if (g_bos[k].used) {
++				if (g_bos[k].zombie) {
++					zombies++;
++				}
++				if (g_bos[k].refs > 0u) {
++					held++;
++				}
++			}
++		}
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		printf("DDV GPU BO_ALLOC FAIL [max_bos]: owner=%#llx sz=%llu alloc=%llu cap=%u zombies=%u refs_gt0=%u nfree=%u\n",
++		    (unsigned long long)owner, (unsigned long long)size,
++		    (unsigned long long)alloc_sz, DDV_GPU_MAX_BOS, zombies, held, nfree_snap);
+ 		rgpu_bo_free_mappable(md);
+ 		return ENOSPC;
+ 	}
+ 	iova = ddv_iova_alloc_locked(alloc_sz);
+ 	if (iova == 0ull) {
+-		lck_mtx_unlock(&ddv_gpu_mtx);
++		uint32_t k, nfree_snap = g_nfree;
++		uint64_t max_hole = 0ull, total_free = 0ull;
++		for (k = 0u; k < g_nfree; k++) {
++			total_free += g_free[k].size;
++			if (g_free[k].size > max_hole) {
++				max_hole = g_free[k].size;
++			}
++		}
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		printf("DDV GPU BO_ALLOC FAIL [iova]: owner=%#llx alloc=%llu nfree=%u max_hole=%llu total_free=%llu\n",
++		    (unsigned long long)owner, (unsigned long long)alloc_sz,
++		    nfree_snap, (unsigned long long)max_hole, (unsigned long long)total_free);
+ 		rgpu_bo_free_mappable(md);
+ 		return ENOMEM;
+ 	}
+@@ -721,6 +755,9 @@
+ 	if (err != 0) {
+ 		ddv_iova_free_locked(iova, alloc_sz);
+ 		lck_mtx_unlock(&ddv_gpu_mtx);
++		printf("DDV GPU BO_ALLOC FAIL [smmu]: owner=%#llx iova=%#llx va=%p alloc=%llu err=%d\n",
++		    (unsigned long long)owner, (unsigned long long)iova, va,
++		    (unsigned long long)alloc_sz, err);
+ 		rgpu_bo_free_mappable(md);
+ 		return err;
+ 	}
+@@ -878,18 +915,46 @@
+ 		}
+ 	}
+ 	if (i >= DDV_GPU_MAX_BOS) {
+-		lck_mtx_unlock(&ddv_gpu_mtx);
++		uint32_t k, zombies = 0u, held = 0u, nfree_snap = g_nfree;
++		for (k = 0u; k < DDV_GPU_MAX_BOS; k++) {
++			if (g_bos[k].used) {
++				if (g_bos[k].zombie) {
++					zombies++;
++				}
++				if (g_bos[k].refs > 0u) {
++					held++;
++				}
++			}
++		}
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		printf("DDV GPU BO_IMPORT FAIL [max_bos]: owner=%#llx sz=%llu alloc=%llu cap=%u zombies=%u refs_gt0=%u nfree=%u\n",
++		    (unsigned long long)owner, (unsigned long long)size,
++		    (unsigned long long)alloc_sz, DDV_GPU_MAX_BOS, zombies, held, nfree_snap);
+ 		return ENOSPC;
+ 	}
+ 	iova = ddv_iova_alloc_locked(alloc_sz);
+ 	if (iova == 0ull) {
+-		lck_mtx_unlock(&ddv_gpu_mtx);
++		uint32_t k, nfree_snap = g_nfree;
++		uint64_t max_hole = 0ull, total_free = 0ull;
++		for (k = 0u; k < g_nfree; k++) {
++			total_free += g_free[k].size;
++			if (g_free[k].size > max_hole) {
++				max_hole = g_free[k].size;
++			}
++		}
++		lck_mtx_unlock(&ddv_gpu_mtx);
++		printf("DDV GPU BO_IMPORT FAIL [iova]: owner=%#llx alloc=%llu nfree=%u max_hole=%llu total_free=%llu\n",
++		    (unsigned long long)owner, (unsigned long long)alloc_sz,
++		    nfree_snap, (unsigned long long)max_hole, (unsigned long long)total_free);
+ 		return ENOMEM;
+ 	}
+ 	err = ddv_smmu_map_gem_import(iova, size, import_ctx, pa_fn);
+ 	if (err != 0) {
+ 		ddv_iova_free_locked(iova, alloc_sz);
+ 		lck_mtx_unlock(&ddv_gpu_mtx);
++		printf("DDV GPU BO_IMPORT FAIL [smmu]: owner=%#llx iova=%#llx alloc=%llu err=%d\n",
++		    (unsigned long long)owner, (unsigned long long)iova,
++		    (unsigned long long)alloc_sz, err);
+ 		return err;
+ 	}
+ 	g_bos[i].used = 1;
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -274,6 +274,7 @@
+ 	case EBUSY:     return kIOReturnBusy;
+ 	case ENOENT:    return kIOReturnNotFound;
+ 	case ENOSYS:    return kIOReturnUnsupported;
++	case ENOSPC:    return kIOReturnNoSpace;
+ 	default:        return kIOReturnError;
+ 	}
+ }
+@@ -428,14 +429,21 @@
+ 	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
+ 	    kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, (vm_size_t)size);
+ 	if (md == NULL) {
++		IOLog("DDV GPU BO_ALLOC FAIL [md_null]: size=%llu\n",
++		    (unsigned long long)size);
+ 		return NULL;
+ 	}
+-	if (md->prepare() != kIOReturnSuccess) {
++	IOReturn kr = md->prepare();
++	if (kr != kIOReturnSuccess) {
++		IOLog("DDV GPU BO_ALLOC FAIL [md_prepare]: size=%llu kr=%#x\n",
++		    (unsigned long long)size, (unsigned int)kr);
+ 		md->release();
+ 		return NULL;
+ 	}
+ 	void *va = md->getBytesNoCopy();
+ 	if (va == NULL) {
++		IOLog("DDV GPU BO_ALLOC FAIL [md_va_null]: size=%llu\n",
++		    (unsigned long long)size);
+ 		md->complete();
+ 		md->release();
+ 		return NULL;
