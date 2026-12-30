@@ -1,0 +1,175 @@
+diff --git a/bsd/dev/ddv_gpu_probe.c b/bsd/dev/ddv_gpu_probe.c
+--- a/bsd/dev/ddv_gpu_probe.c
++++ b/bsd/dev/ddv_gpu_probe.c
+@@ -121,6 +121,149 @@
+ 	}
+ 	printf("DDV GPU RCG: %s cmd=%#x->%#x cfg=%#x->%#x\n", name, cmd0, cmd1, cfg0, cfg);
+ }
++
++struct ddv_gfx_pll_pt {
++	uint32_t mhz;
++	uint32_t l;
++	uint32_t alpha;
++	uint32_t alpha_hi;
++	uint32_t post_div_val;
++	uint32_t rcg_pre_div;
++};
++
++/*
++ * SDM660 gpu_pll0 (CLK_ALPHA_PLL_TYPE_DEFAULT, 19.2 MHz XO, 500-1000 MHz VCO):
++ * entries from linux gpucc-sdm660.c ftbl_gfx3d_clk_src + sdm660.dtsi corners.
++ * No RPM SMD vdd_gfx scaling yet, so cap at SVS (370 MHz) and default to MinSVS.
++ */
++static const struct ddv_gfx_pll_pt ddv_gfx_pll_pts[] = {
++	{ 160u, 0x21u, 0x55555500u, 0x55u, 0x1u, 3u }, /* 640 MHz / 2 / 2 (MinSVS) */
++	{ 266u, 0x1bu, 0x55555500u, 0xb5u, 0x0u, 3u }, /* 532 MHz / 1 / 2 (LowSVS) */
++	{ 370u, 0x26u, 0xaaaaab00u, 0x8au, 0x0u, 3u }, /* 740 MHz / 1 / 2 (SVS) */
++};
++
++#define DDV_PLL_MODE_OUTCTRL       (1u << 0)
++#define DDV_PLL_MODE_BYPASSNL      (1u << 1)
++#define DDV_PLL_MODE_RESET_N       (1u << 2)
++#define DDV_PLL_MODE_VOTE_FSM      (1u << 20)
++#define DDV_PLL_MODE_LOCK_DET      (1u << 31)
++#define DDV_PLL_L_VAL_OFF          0x04u
++#define DDV_PLL_ALPHA_VAL_OFF      0x08u
++#define DDV_PLL_ALPHA_VAL_U_OFF    0x0cu
++#define DDV_PLL_USER_CTL_OFF       0x10u
++#define DDV_PLL_USER_CTL_U_OFF     0x14u
++#define DDV_PLL_CONFIG_CTL_OFF     0x18u
++#define DDV_PLL_STATUS_OFF         0x24u
++#define DDV_PLL_USER_MAIN_OUT      (1u << 0)
++#define DDV_PLL_USER_POST_DIV_MASK (0xfu << 8)
++#define DDV_PLL_USER_VCO_MASK      (0x3u << 20)
++#define DDV_PLL_USER_VCO_VAL       (0x2u << 20)
++#define DDV_PLL_USER_ALPHA_EN      (1u << 24)
++#define DDV_PLL_CONFIG_CTL_VAL     0x4001055bu
++
++static void
++ddv_gpu_set_gfx_pll(vm_offset_t gpucc)
++{
++	uint32_t target_mhz = 160u;
++	uint32_t mode0 = ddv_gpu_rd32(gpucc, 0x00u);
++	uint32_t l0 = ddv_gpu_rd32(gpucc, DDV_PLL_L_VAL_OFF);
++	uint32_t a0 = ddv_gpu_rd32(gpucc, DDV_PLL_ALPHA_VAL_OFF);
++	uint32_t ah0 = ddv_gpu_rd32(gpucc, DDV_PLL_ALPHA_VAL_U_OFF);
++	uint32_t u0 = ddv_gpu_rd32(gpucc, DDV_PLL_USER_CTL_OFF);
++	uint32_t uu0 = ddv_gpu_rd32(gpucc, DDV_PLL_USER_CTL_U_OFF);
++	uint32_t cc0 = ddv_gpu_rd32(gpucc, DDV_PLL_CONFIG_CTL_OFF);
++	uint32_t st0 = ddv_gpu_rd32(gpucc, DDV_PLL_STATUS_OFF);
++	uint32_t cmd0 = ddv_gpu_rd32(gpucc, 0x1070u);
++	uint32_t cfg0 = ddv_gpu_rd32(gpucc, 0x1074u);
++
++	printf("DDV GPU PLL0 pre: mode=%#x l=%#x a=%#x ah=%#x user=%#x user_u=%#x cfg=%#x st=%#x\n",
++	    mode0, l0, a0, ah0, u0, uu0, cc0, st0);
++
++	(void)PE_parse_boot_argn("ddvgpu_mhz", &target_mhz, sizeof(target_mhz));
++	if (target_mhz == 0u || target_mhz == 19u) {
++		printf("DDV GPU PLL0: staying on 19.2 MHz XO (ddvgpu_mhz=%u)\n", target_mhz);
++		return;
++	}
++
++	int idx = -1;
++	for (uint32_t i = 0; i < (uint32_t)(sizeof(ddv_gfx_pll_pts) / sizeof(ddv_gfx_pll_pts[0])); i++) {
++		if (ddv_gfx_pll_pts[i].mhz == target_mhz) {
++			idx = (int)i;
++			break;
++		}
++	}
++	if (idx < 0) {
++		printf("DDV GPU PLL0: unsupported ddvgpu_mhz=%u (valid: 19,160,266,370), staying on XO\n",
++		    target_mhz);
++		return;
++	}
++	const struct ddv_gfx_pll_pt *pt = &ddv_gfx_pll_pts[idx];
++	if ((mode0 & DDV_PLL_MODE_VOTE_FSM) != 0u) {
++		printf("DDV GPU PLL0: FSM mode set (mode=%#x), staying on XO\n", mode0);
++		return;
++	}
++	if (((cfg0 >> 8) & 0x7u) == 1u) {
++		printf("DDV GPU PLL0: gfx3d already on pll0 (cfg=%#x), leaving as-is\n", cfg0);
++		return;
++	}
++
++	uint32_t dis_mask = DDV_PLL_MODE_OUTCTRL | DDV_PLL_MODE_BYPASSNL | DDV_PLL_MODE_RESET_N;
++	uint32_t m_base = mode0 & ~dis_mask;
++	if ((mode0 & dis_mask) != 0u) {
++		ddv_gpu_wr32(gpucc, 0x00u, m_base);
++		ddv_gpu_mb();
++		ddv_gpu_udelay(5u);
++	}
++
++	ddv_gpu_wr32(gpucc, DDV_PLL_L_VAL_OFF, pt->l);
++	ddv_gpu_wr32(gpucc, DDV_PLL_ALPHA_VAL_OFF, pt->alpha);
++	ddv_gpu_wr32(gpucc, DDV_PLL_ALPHA_VAL_U_OFF, pt->alpha_hi);
++	ddv_gpu_wr32(gpucc, DDV_PLL_CONFIG_CTL_OFF, DDV_PLL_CONFIG_CTL_VAL);
++
++	uint32_t umask = DDV_PLL_USER_MAIN_OUT | DDV_PLL_USER_POST_DIV_MASK |
++	    DDV_PLL_USER_VCO_MASK | DDV_PLL_USER_ALPHA_EN;
++	uint32_t uval = DDV_PLL_USER_MAIN_OUT | (pt->post_div_val << 8) |
++	    DDV_PLL_USER_VCO_VAL | DDV_PLL_USER_ALPHA_EN;
++	ddv_gpu_wr32(gpucc, DDV_PLL_USER_CTL_OFF, (u0 & ~umask) | uval);
++	ddv_gpu_mb();
++
++	ddv_gpu_wr32(gpucc, 0x00u, m_base | DDV_PLL_MODE_BYPASSNL);
++	ddv_gpu_mb();
++	ddv_gpu_udelay(5u);
++	ddv_gpu_wr32(gpucc, 0x00u, m_base | DDV_PLL_MODE_BYPASSNL | DDV_PLL_MODE_RESET_N);
++	ddv_gpu_mb();
++
++	uint32_t m_lock = ddv_gpu_poll_mask(gpucc, 0x00u, DDV_PLL_MODE_LOCK_DET,
++	    DDV_PLL_MODE_LOCK_DET, 1000u);
++	int locked = (m_lock & DDV_PLL_MODE_LOCK_DET) != 0u;
++	if (!locked) {
++		printf("DDV GPU PLL0: LOCK TIMEOUT target=%u mode=%#x user=%#x st=%#x, staying on XO\n",
++		    pt->mhz, m_lock, ddv_gpu_rd32(gpucc, DDV_PLL_USER_CTL_OFF),
++		    ddv_gpu_rd32(gpucc, DDV_PLL_STATUS_OFF));
++		ddv_gpu_wr32(gpucc, 0x00u, m_base);
++		ddv_gpu_mb();
++		return;
++	}
++
++	ddv_gpu_wr32(gpucc, 0x00u, m_lock | DDV_PLL_MODE_OUTCTRL);
++	ddv_gpu_mb();
++	printf("DDV GPU PLL0 post: target=%u MHz mode=%#x user=%#x st=%#x locked=1\n",
++	    pt->mhz, ddv_gpu_rd32(gpucc, 0x00u),
++	    ddv_gpu_rd32(gpucc, DDV_PLL_USER_CTL_OFF),
++	    ddv_gpu_rd32(gpucc, DDV_PLL_STATUS_OFF));
++
++	/* Switch gfx3d_clk_src (0x1070/0x1074) to gpu_pll0 (src_sel=1), mode=0, hid_div=3 (div 2) */
++	uint32_t cfg1 = (cfg0 & ~0x371fu) | (1u << 8) | pt->rcg_pre_div;
++	ddv_gpu_wr32(gpucc, 0x1074u, cfg1);
++	ddv_gpu_mb();
++	ddv_gpu_wr32(gpucc, 0x1070u, cmd0 | CMD_UPDATE);
++	ddv_gpu_mb();
++	uint32_t cmd1 = ddv_gpu_poll_mask(gpucc, 0x1070u, CMD_UPDATE, 0u, 500u);
++	uint32_t cbcr1 = ddv_gpu_rd32(gpucc, 0x1098u);
++	printf("DDV GPU RCG: gfx3d-pll0 cmd=%#x->%#x cfg=%#x->%#x cbcr=%#x%s\n",
++	    cmd0, cmd1, cfg0, cfg1, cbcr1,
++	    (cmd1 & CMD_UPDATE) != 0u ? " TIMEOUT" : "");
++}
+ 
+ static void
+ ddv_gpu_dump_smmu(void)
+@@ -544,6 +687,9 @@
+ 		gfx3d_on = ddv_gpu_enable_branch(gpucc, 0x1098u, "gfx3d");
+ 		ddv_gpu_rcg_xo(gpucc, 0x10b0u, 0, "rbbmtimer");
+ 		(void)ddv_gpu_enable_branch(gpucc, 0x10d0u, "rbbmtimer");
++		if (gfx3d_on) {
++			ddv_gpu_set_gfx_pll(gpucc);
++		}
+ 	}
+ 
+ 	if (!gx_on || !gfx3d_on) {
+diff --git a/bsd/dev/ddv_gpu_core.c b/bsd/dev/ddv_gpu_core.c
+--- a/bsd/dev/ddv_gpu_core.c
++++ b/bsd/dev/ddv_gpu_core.c
+@@ -463,6 +463,8 @@
+ 			(void)ddv_reg_rd(A5XX_RBBM_INT_0_STATUS);
+ 			ddv_mb();
+ 			sweet_gic_disable_spi(DDV_GPU_IRQ_INTID);
++			printf("DDV GPU CORE: spurious IRQ storm (%u, st=%#x), disabling spi332 (poll fallback)\n",
++			    g_spur_consec, st);
+ 		}
+ 	}
+ }
