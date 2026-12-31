@@ -1,0 +1,262 @@
+diff --git a/bsd/dev/ddv_gpu_probe.c b/bsd/dev/ddv_gpu_probe.c
+--- a/bsd/dev/ddv_gpu_probe.c
++++ b/bsd/dev/ddv_gpu_probe.c
+@@ -332,7 +332,7 @@
+ 
+ 	/* Perfctr: SEL_0 reg 0x46b -> 0x11AC = 1 (ALWAYS_ON); CNTL reg 0x464 -> 0x1190 = 1.
+ 	 * RBBM_0_LO/HI reg 0x3b0/0x3b1 -> 0xEC0/0xEC4. */
+-	ddv_gpu_wr32(gpu, 0x11acu, 1);
++	ddv_gpu_wr32(gpu, 0x11acu, 0);
+ 	ddv_gpu_wr32(gpu, 0x1190u, 1);
+ 	ddv_gpu_mb();
+ 	uint32_t t0_lo = ddv_gpu_rd32(gpu, 0x0ec0u);
+diff --git a/bsd/dev/ddv_gpu_core.c b/bsd/dev/ddv_gpu_core.c
+--- a/bsd/dev/ddv_gpu_core.c
++++ b/bsd/dev/ddv_gpu_core.c
+@@ -1165,6 +1165,38 @@
+ 	return 0;
+ }
+ 
++static uint32_t g_diag_submits;
++static uint32_t g_diag_cl_bos;
++static uint32_t g_diag_max_nr;
++static uint64_t g_diag_cl_bytes;
++static uint64_t g_diag_max_bo;
++static uint64_t g_diag_cl_us;
++static uint64_t g_diag_rb_us;
++static uint64_t g_diag_rbc_us;
++static uint64_t g_diag_rbbm_prev;
++static uint64_t g_diag_rbbm_cyc;
++static int g_diag_rbbm_init;
++
++static uint32_t g_diag_fini_c;
++static uint64_t g_diag_fini_bytes;
++static uint64_t g_diag_fini_us;
++static uint32_t g_diag_prep_c;
++static uint64_t g_diag_prep_w_us;
++static uint64_t g_diag_prep_inv_bytes;
++static uint64_t g_diag_prep_inv_us;
++static uint32_t g_diag_wf_calls;
++static uint32_t g_diag_wf_fast;
++static uint32_t g_diag_wf_blks;
++static uint64_t g_diag_wf_us;
++
++static uint64_t
++ddv_diag_us_since(uint64_t t0)
++{
++	uint64_t ns = 0ull;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	return ns / 1000ull;
++}
++
+ int
+ ddv_gpu_bo_cpu_prep(uint64_t owner, uint32_t handle, uint32_t op,
+     int64_t tv_sec, int64_t tv_nsec)
+@@ -1201,11 +1233,17 @@
+ 				}
+ 				return EBUSY;
+ 			}
++			{ uint64_t diag_t0 = mach_absolute_time();
+ 			err = ddv_gpu_wait_fence(fence, tv_sec, tv_nsec);
++			__atomic_fetch_add(&g_diag_prep_w_us, ddv_diag_us_since(diag_t0), __ATOMIC_RELAXED); }
+ 		}
+ 	}
+ 	if (err == 0 && va != NULL && (op & (DDV_PREP_READ | DDV_PREP_WRITE)) != 0u) {
++		{ uint64_t diag_t0 = mach_absolute_time();
+ 		ddv_dcache_inval(va, sz);
++		__atomic_fetch_add(&g_diag_prep_c, 1u, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&g_diag_prep_inv_bytes, sz, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&g_diag_prep_inv_us, ddv_diag_us_since(diag_t0), __ATOMIC_RELAXED); }
+ 	}
+ 	lck_mtx_lock(&ddv_gpu_mtx);
+ 	ddv_gpu_import_rel_fn rel_fn = NULL;
+@@ -1231,7 +1269,12 @@
+ 	}
+ 	ddv_bo_ref_locked(bo);
+ 	if (bo->va != NULL) {
+-		ddv_dcache_clean(bo->va, bo->alloc_size);
++		{ uint64_t diag_t0 = mach_absolute_time();
++	uint64_t diag_sz = bo->alloc_size;
++	ddv_dcache_clean(bo->va, diag_sz);
++	__atomic_fetch_add(&g_diag_fini_c, 1u, __ATOMIC_RELAXED);
++	__atomic_fetch_add(&g_diag_fini_bytes, diag_sz, __ATOMIC_RELAXED);
++	__atomic_fetch_add(&g_diag_fini_us, ddv_diag_us_since(diag_t0), __ATOMIC_RELAXED); }
+ 	}
+ 	ddv_gpu_import_rel_fn rel_fn = NULL;
+ 	void *rel_ctx = NULL;
+@@ -1293,6 +1336,14 @@
+     const struct ddv_gpu_submit_cmd *cmds, uint32_t nr_cmds,
+     uint32_t *fence_out)
+ {
++	int diag_do_print = 0;
++	uint32_t dp_cl_bos = 0u, dp_max_nr = 0u, dp_fini_c = 0u, dp_prep_c = 0u;
++	uint32_t dp_wf_c = 0u, dp_wf_f = 0u, dp_wf_b = 0u;
++	uint64_t dp_cl_us = 0ull, dp_cl_bytes = 0ull, dp_max_bo = 0ull;
++	uint64_t dp_rb_us = 0ull, dp_rbc_us = 0ull, dp_cyc = 0ull;
++	uint64_t dp_fini_us = 0ull, dp_fini_bytes = 0ull;
++	uint64_t dp_prep_w_us = 0ull, dp_prep_inv_us = 0ull, dp_prep_inv_bytes = 0ull;
++	uint64_t dp_wf_us = 0ull;
+ 	uint32_t *bidxs = NULL;
+ 	size_t bidxs_sz;
+ 	uint32_t i, need, start_wptr, fence;
+@@ -1334,16 +1385,30 @@
+ 		}
+ 	}
+ 	/* Clean all referenced BOs before handing them to the GPU */
+-	for (i = 0u; i < nr_bos; i++) {
+-		struct ddv_bo *bo = &g_bos[bidxs[i]];
+-		if (bo->va != NULL) {
+-			ddv_dcache_clean(bo->va, bo->alloc_size);
+-		}
++	{
++		uint64_t diag_t0 = mach_absolute_time();
++		if (nr_bos > g_diag_max_nr) {
++			g_diag_max_nr = nr_bos;
++		}
++		for (i = 0u; i < nr_bos; i++) {
++			struct ddv_bo *bo = &g_bos[bidxs[i]];
++			if (bo->va != NULL) {
++				ddv_dcache_clean(bo->va, bo->alloc_size);
++				g_diag_cl_bos++;
++				g_diag_cl_bytes += bo->alloc_size;
++				if (bo->alloc_size > g_diag_max_bo) {
++					g_diag_max_bo = bo->alloc_size;
++				}
++			}
++		}
++		g_diag_cl_us += ddv_diag_us_since(diag_t0);
+ 	}
+ 
+ 	/* 4 dwords per IB1 + WFI(1) + WAIT_MEM_WRITES(1) + CACHE_FLUSH_TS(5) */
+ 	need = nr_cmds * 4u + 7u;
++	{ uint64_t diag_t0 = mach_absolute_time();
+ 	err = ddv_rb_reserve_locked(need);
++	g_diag_rb_us += ddv_diag_us_since(diag_t0); }
+ 	if (err != 0) {
+ 		goto out_unlock;
+ 	}
+@@ -1370,7 +1435,9 @@
+ 	g_rb[g_wptr++] = (uint32_t)(fence_pa >> 32);
+ 	g_rb[g_wptr++] = fence;
+ 
++	{ uint64_t diag_t0 = mach_absolute_time();
+ 	ddv_dcache_clean(&g_rb[start_wptr], (uint64_t)need * 4ull);
++	g_diag_rbc_us += ddv_diag_us_since(diag_t0); }
+ 	if (g_wptr >= DDV_RB_DWORDS) {
+ 		g_wptr = 0u;
+ 	}
+@@ -1381,9 +1448,63 @@
+ 		g_bos[bidxs[i]].last_fence = fence;
+ 	}
+ 	*fence_out = fence;
++	{
++		uint32_t hi0, lo, hi1;
++		uint64_t rbbm_now;
++		do {
++			hi0 = ddv_reg_rd(0x3b1u);
++			lo = ddv_reg_rd(0x3b0u);
++			hi1 = ddv_reg_rd(0x3b1u);
++		} while (hi0 != hi1);
++		rbbm_now = ((uint64_t)hi1 << 32) | (uint64_t)lo;
++		if (g_diag_rbbm_init != 0) {
++			g_diag_rbbm_cyc += rbbm_now - g_diag_rbbm_prev;
++		} else {
++			g_diag_rbbm_init = 1;
++		}
++		g_diag_rbbm_prev = rbbm_now;
++	}
++	g_diag_submits++;
++	if ((g_diag_submits & 63u) == 0u) {
++		diag_do_print = 1;
++		dp_cl_bos = g_diag_cl_bos; g_diag_cl_bos = 0u;
++		dp_max_nr = g_diag_max_nr; g_diag_max_nr = 0u;
++		dp_cl_bytes = g_diag_cl_bytes; g_diag_cl_bytes = 0ull;
++		dp_max_bo = g_diag_max_bo; g_diag_max_bo = 0ull;
++		dp_cl_us = g_diag_cl_us; g_diag_cl_us = 0ull;
++		dp_rb_us = g_diag_rb_us; g_diag_rb_us = 0ull;
++		dp_rbc_us = g_diag_rbc_us; g_diag_rbc_us = 0ull;
++		dp_cyc = g_diag_rbbm_cyc; g_diag_rbbm_cyc = 0ull;
++		dp_fini_c = __atomic_exchange_n(&g_diag_fini_c, 0u, __ATOMIC_RELAXED);
++		dp_fini_bytes = __atomic_exchange_n(&g_diag_fini_bytes, 0ull, __ATOMIC_RELAXED);
++		dp_fini_us = __atomic_exchange_n(&g_diag_fini_us, 0ull, __ATOMIC_RELAXED);
++		dp_prep_c = __atomic_exchange_n(&g_diag_prep_c, 0u, __ATOMIC_RELAXED);
++		dp_prep_w_us = __atomic_exchange_n(&g_diag_prep_w_us, 0ull, __ATOMIC_RELAXED);
++		dp_prep_inv_bytes = __atomic_exchange_n(&g_diag_prep_inv_bytes, 0ull, __ATOMIC_RELAXED);
++		dp_prep_inv_us = __atomic_exchange_n(&g_diag_prep_inv_us, 0ull, __ATOMIC_RELAXED);
++		dp_wf_c = __atomic_exchange_n(&g_diag_wf_calls, 0u, __ATOMIC_RELAXED);
++		dp_wf_f = __atomic_exchange_n(&g_diag_wf_fast, 0u, __ATOMIC_RELAXED);
++		dp_wf_b = __atomic_exchange_n(&g_diag_wf_blks, 0u, __ATOMIC_RELAXED);
++		dp_wf_us = __atomic_exchange_n(&g_diag_wf_us, 0ull, __ATOMIC_RELAXED);
++	}
+ out_unlock:
+ 	lck_mtx_unlock(&ddv_gpu_mtx);
+ 	kfree_data(bidxs, (vm_size_t)bidxs_sz);
++	if (diag_do_print != 0) {
++		printf("DDV PERF[64]: clean=%lluus(%lluKB,%ubos,maxbo=%lluKB,maxnr=%u) rb=%lluus rbc=%lluus "
++		    "fini=%lluus(%lluKB,%uc) prep=%lluus(w=%lluus,inv=%lluKB,%uc) "
++		    "wf=%lluus(%uc,fast=%u,blk=%u) rbbm0=%llu\n",
++		    (unsigned long long)dp_cl_us, (unsigned long long)(dp_cl_bytes >> 10),
++		    (unsigned)dp_cl_bos, (unsigned long long)(dp_max_bo >> 10),
++		    (unsigned)dp_max_nr, (unsigned long long)dp_rb_us,
++		    (unsigned long long)dp_rbc_us,
++		    (unsigned long long)dp_fini_us, (unsigned long long)(dp_fini_bytes >> 10),
++		    (unsigned)dp_fini_c, (unsigned long long)dp_prep_inv_us,
++		    (unsigned long long)dp_prep_w_us, (unsigned long long)(dp_prep_inv_bytes >> 10),
++		    (unsigned)dp_prep_c, (unsigned long long)dp_wf_us,
++		    (unsigned)dp_wf_c, (unsigned)dp_wf_f, (unsigned)dp_wf_b,
++		    (unsigned long long)dp_cyc);
++	}
+ 	return err;
+ }
+ 
+@@ -1393,6 +1514,7 @@
+ 	uint64_t ns, start, now, limit, step_dl;
+ 	uint32_t max_fence;
+ 	int err = 0;
++	uint32_t diag_wf_blks = 0u;
+ 
+ 	if (!g_ready) {
+ 		return ENODEV;
+@@ -1412,11 +1534,13 @@
+ 	}
+ 	ddv_fence_refresh();
+ 	if (__atomic_load_n(&g_completed_fence, __ATOMIC_ACQUIRE) >= fence) {
++		__atomic_fetch_add(&g_diag_wf_fast, 1u, __ATOMIC_RELAXED);
+ 		return 0;
+ 	}
+ 	if (ns == 0ull) {
+ 		return ETIMEDOUT;
+ 	}
++	__atomic_fetch_add(&g_diag_wf_calls, 1u, __ATOMIC_RELAXED);
+ 	start = mach_absolute_time();
+ 	nanoseconds_to_absolutetime(ns, &limit);
+ 
+@@ -1438,15 +1562,16 @@
+ 		ddv_fence_refresh();
+ 		if (__atomic_load_n(&g_completed_fence, __ATOMIC_ACQUIRE) >= fence) {
+ 			clear_wait(current_thread(), THREAD_AWAKENED);
+-			return 0;
++			__atomic_fetch_add(&g_diag_wf_blks, diag_wf_blks, __ATOMIC_RELAXED); __atomic_fetch_add(&g_diag_wf_us, ddv_diag_us_since(start), __ATOMIC_RELAXED); return 0;
+ 		}
+ 		wr = thread_block(THREAD_CONTINUE_NULL);
++		diag_wf_blks++;
+ 		if (wr == THREAD_INTERRUPTED) {
+-			return EINTR;
++			__atomic_fetch_add(&g_diag_wf_blks, diag_wf_blks, __ATOMIC_RELAXED); __atomic_fetch_add(&g_diag_wf_us, ddv_diag_us_since(start), __ATOMIC_RELAXED); return EINTR;
+ 		}
+ 		ddv_fence_refresh();
+ 		if (__atomic_load_n(&g_completed_fence, __ATOMIC_ACQUIRE) >= fence) {
+-			return 0;
++			__atomic_fetch_add(&g_diag_wf_blks, diag_wf_blks, __ATOMIC_RELAXED); __atomic_fetch_add(&g_diag_wf_us, ddv_diag_us_since(start), __ATOMIC_RELAXED); return 0;
+ 		}
+ 	}
+ 
+@@ -1460,7 +1585,7 @@
+ 	    ddv_rd(g_smmu, SMMU_sGFSR), ddv_rd(g_cb0, SMMU_CB_FSR),
+ 	    ddv_rd(g_cb0, SMMU_CB_FAR_HI), ddv_rd(g_cb0, SMMU_CB_FAR_LO),
+ 	    ddv_rd(g_cb0, SMMU_CB_FSYNR0));
+-	return ETIMEDOUT;
++	__atomic_fetch_add(&g_diag_wf_blks, diag_wf_blks, __ATOMIC_RELAXED); __atomic_fetch_add(&g_diag_wf_us, ddv_diag_us_since(start), __ATOMIC_RELAXED); return ETIMEDOUT;
+ }
+ 
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
