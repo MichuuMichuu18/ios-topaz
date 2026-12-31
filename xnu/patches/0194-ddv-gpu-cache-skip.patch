@@ -1,0 +1,170 @@
+diff --git a/bsd/dev/ddv_gpu_core.c b/bsd/dev/ddv_gpu_core.c
+--- a/bsd/dev/ddv_gpu_core.c
++++ b/bsd/dev/ddv_gpu_core.c
+@@ -104,6 +104,7 @@
+ 	int zombie;
+ 	uint32_t refs;
+ 	int imported;
++	int cpu_mapped;
+ 	void *import_ctx;
+ 	ddv_gpu_import_rel_fn import_rel;
+ };
+@@ -778,6 +779,7 @@
+ 	g_bos[i].last_fence = 0u;
+ 	g_bos[i].zombie = 0;
+ 	g_bos[i].refs = 1u;
++	g_bos[i].cpu_mapped = 0;
+ 	*handle_out = g_bos[i].handle;
+ 	lck_mtx_unlock(&ddv_gpu_mtx);
+ 	return 0;
+@@ -821,6 +823,9 @@
+ 		lck_mtx_unlock(&ddv_gpu_mtx);
+ 		return ENOENT;
+ 	}
++	if (bo->va != NULL) {
++		bo->cpu_mapped = 1;
++	}
+ 	*va_out = (vm_offset_t)bo->va;
+ 	*size_out = bo->alloc_size;
+ 	lck_mtx_unlock(&ddv_gpu_mtx);
+@@ -842,6 +847,9 @@
+ 		lck_mtx_unlock(&ddv_gpu_mtx);
+ 		return ENOENT;
+ 	}
++	if (bo->md != NULL) {
++		bo->cpu_mapped = 1;
++	}
+ 	*md_out = bo->md;
+ 	*size_out = bo->alloc_size;
+ 	lck_mtx_unlock(&ddv_gpu_mtx);
+@@ -974,6 +982,7 @@
+ 	g_bos[i].zombie = 0;
+ 	g_bos[i].refs = 1u;
+ 	g_bos[i].imported = 1;
++	g_bos[i].cpu_mapped = 0;
+ 	g_bos[i].import_ctx = import_ctx;
+ 	g_bos[i].import_rel = rel_fn;
+ 	*handle_out = g_bos[i].handle;
+@@ -1188,6 +1197,24 @@
+ static uint32_t g_diag_wf_fast;
+ static uint32_t g_diag_wf_blks;
+ static uint64_t g_diag_wf_us;
++static int g_noclean_inited;
++static uint32_t g_noclean_mask;
++static uint32_t g_diag_skip_b, g_diag_map_b, g_diag_imp_b;
++static uint64_t g_diag_skip_bytes, g_diag_map_bytes, g_diag_imp_bytes;
++static uint64_t g_diag_max_skip, g_diag_max_map, g_diag_max_imp;
++static uint32_t g_diag_last_nc;
++
++static uint32_t
++ddv_noclean_get(void)
++{
++	if (!g_noclean_inited) {
++		uint32_t v = 1u; /* bit0: skip !imported && !cpu_mapped (safe) */
++		(void)PE_parse_boot_argn("ddvgpu_noclean", &v, sizeof(v));
++		g_noclean_mask = v;
++		g_noclean_inited = 1;
++	}
++	return g_noclean_mask;
++}
+ 
+ static uint64_t
+ ddv_diag_us_since(uint64_t t0)
+@@ -1344,6 +1371,10 @@
+ 	uint64_t dp_fini_us = 0ull, dp_fini_bytes = 0ull;
+ 	uint64_t dp_prep_w_us = 0ull, dp_prep_inv_us = 0ull, dp_prep_inv_bytes = 0ull;
+ 	uint64_t dp_wf_us = 0ull;
++	uint32_t nc_mask = 0u, dp_nc_mask = 0u;
++	uint32_t dp_skip_b = 0u, dp_map_b = 0u, dp_imp_b = 0u;
++	uint64_t dp_skip_bytes = 0ull, dp_map_bytes = 0ull, dp_imp_bytes = 0ull;
++	uint64_t dp_max_skip = 0ull, dp_max_map = 0ull, dp_max_imp = 0ull;
+ 	uint32_t *bidxs = NULL;
+ 	size_t bidxs_sz;
+ 	uint32_t i, need, start_wptr, fence;
+@@ -1384,21 +1415,50 @@
+ 			goto out_unlock;
+ 		}
+ 	}
+-	/* Clean all referenced BOs before handing them to the GPU */
++	/* Clean referenced BOs per ddvgpu_noclean (default 0x1: skip unmapped non-imported) */
+ 	{
+ 		uint64_t diag_t0 = mach_absolute_time();
++		nc_mask = ddv_noclean_get();
++		g_diag_last_nc = nc_mask;
+ 		if (nr_bos > g_diag_max_nr) {
+ 			g_diag_max_nr = nr_bos;
+ 		}
+ 		for (i = 0u; i < nr_bos; i++) {
+ 			struct ddv_bo *bo = &g_bos[bidxs[i]];
+-			if (bo->va != NULL) {
+-				ddv_dcache_clean(bo->va, bo->alloc_size);
+-				g_diag_cl_bos++;
+-				g_diag_cl_bytes += bo->alloc_size;
+-				if (bo->alloc_size > g_diag_max_bo) {
+-					g_diag_max_bo = bo->alloc_size;
++			int skip = 0;
++			if (bo->va == NULL) {
++				continue;
++			}
++			if (bo->imported) {
++				skip = ((nc_mask & 2u) != 0u);
++				g_diag_imp_b++;
++				g_diag_imp_bytes += bo->alloc_size;
++				if (bo->alloc_size > g_diag_max_imp) {
++					g_diag_max_imp = bo->alloc_size;
++				}
++			} else if (bo->cpu_mapped) {
++				skip = ((nc_mask & 4u) != 0u);
++				g_diag_map_b++;
++				g_diag_map_bytes += bo->alloc_size;
++				if (bo->alloc_size > g_diag_max_map) {
++					g_diag_max_map = bo->alloc_size;
+ 				}
++			} else {
++				skip = ((nc_mask & 1u) != 0u);
++				g_diag_skip_b++;
++				g_diag_skip_bytes += bo->alloc_size;
++				if (bo->alloc_size > g_diag_max_skip) {
++					g_diag_max_skip = bo->alloc_size;
++				}
++			}
++			if (skip) {
++				continue;
++			}
++			ddv_dcache_clean(bo->va, bo->alloc_size);
++			g_diag_cl_bos++;
++			g_diag_cl_bytes += bo->alloc_size;
++			if (bo->alloc_size > g_diag_max_bo) {
++				g_diag_max_bo = bo->alloc_size;
+ 			}
+ 		}
+ 		g_diag_cl_us += ddv_diag_us_since(diag_t0);
+@@ -1486,6 +1546,16 @@
+ 		dp_wf_f = __atomic_exchange_n(&g_diag_wf_fast, 0u, __ATOMIC_RELAXED);
+ 		dp_wf_b = __atomic_exchange_n(&g_diag_wf_blks, 0u, __ATOMIC_RELAXED);
+ 		dp_wf_us = __atomic_exchange_n(&g_diag_wf_us, 0ull, __ATOMIC_RELAXED);
++		dp_nc_mask = g_diag_last_nc;
++		dp_skip_b = g_diag_skip_b; g_diag_skip_b = 0u;
++		dp_map_b = g_diag_map_b; g_diag_map_b = 0u;
++		dp_imp_b = g_diag_imp_b; g_diag_imp_b = 0u;
++		dp_skip_bytes = g_diag_skip_bytes; g_diag_skip_bytes = 0ull;
++		dp_map_bytes = g_diag_map_bytes; g_diag_map_bytes = 0ull;
++		dp_imp_bytes = g_diag_imp_bytes; g_diag_imp_bytes = 0ull;
++		dp_max_skip = g_diag_max_skip; g_diag_max_skip = 0ull;
++		dp_max_map = g_diag_max_map; g_diag_max_map = 0ull;
++		dp_max_imp = g_diag_max_imp; g_diag_max_imp = 0ull;
+ 	}
+ out_unlock:
+ 	lck_mtx_unlock(&ddv_gpu_mtx);
+@@ -1504,6 +1574,11 @@
+ 		    (unsigned)dp_prep_c, (unsigned long long)dp_wf_us,
+ 		    (unsigned)dp_wf_c, (unsigned)dp_wf_f, (unsigned)dp_wf_b,
+ 		    (unsigned long long)dp_cyc);
++		printf("DDV PERF[64] cls: nc=%#x unm=%lluKB(%ub,max=%lluKB) map=%lluKB(%ub,max=%lluKB) imp=%lluKB(%ub,max=%lluKB)\n",
++		    (unsigned)dp_nc_mask,
++		    (unsigned long long)(dp_skip_bytes >> 10), (unsigned)dp_skip_b, (unsigned long long)(dp_max_skip >> 10),
++		    (unsigned long long)(dp_map_bytes >> 10), (unsigned)dp_map_b, (unsigned long long)(dp_max_map >> 10),
++		    (unsigned long long)(dp_imp_bytes >> 10), (unsigned)dp_imp_b, (unsigned long long)(dp_max_imp >> 10));
+ 	}
+ 	return err;
+ }
