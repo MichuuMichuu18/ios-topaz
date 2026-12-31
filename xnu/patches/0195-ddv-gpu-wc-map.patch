@@ -1,0 +1,24 @@
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -624,7 +624,7 @@
+ 	}
+ 	IOMemoryDescriptor *md = (IOMemoryDescriptor *)md_raw;
+ 	md->retain();
+-	*options = kIOMapDefaultCache;
++	*options = kIOMapWriteCombineCache;
+ 	*memory = md;
+ 	IOLockUnlock(fLock);
+ 	return kIOReturnSuccess;
+diff --git a/bsd/dev/ddv_gpu_core.c b/bsd/dev/ddv_gpu_core.c
+--- a/bsd/dev/ddv_gpu_core.c
++++ b/bsd/dev/ddv_gpu_core.c
+@@ -1208,7 +1208,7 @@
+ ddv_noclean_get(void)
+ {
+ 	if (!g_noclean_inited) {
+-		uint32_t v = 1u; /* bit0: skip !imported && !cpu_mapped (safe) */
++		uint32_t v = 7u; /* bits 0..2: skip unm + imp + WC-mapped */
+ 		(void)PE_parse_boot_argn("ddvgpu_noclean", &v, sizeof(v));
+ 		g_noclean_mask = v;
+ 		g_noclean_inited = 1;
