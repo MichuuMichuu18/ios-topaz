@@ -1,0 +1,186 @@
+diff -ruN a/bsd/dev/ddv_gpu_core.c b/bsd/dev/ddv_gpu_core.c
+--- a/bsd/dev/ddv_gpu_core.c	2027-01-01 17:33:00.147589591 +0100
++++ b/bsd/dev/ddv_gpu_core.c	2027-01-01 17:33:00.200449996 +0100
+@@ -454,6 +454,9 @@
+ static uint64_t g_d2_ba_mtx_us;
+ static uint64_t g_d2_ba_smmu_us;
+ static uint64_t g_d2_ba_max_us;
++static uint64_t g_d2_ba_reap_us;
++static uint32_t g_d2_reap_c;
++static uint32_t g_d2_bo_close_c;
+ static uint64_t g_d2_sub_mtx_us;
+ static uint64_t g_d2_sub_tot_us;
+ static uint64_t g_d2_sub_max_us;
+@@ -725,7 +728,7 @@
+ 	uint32_t i;
+ 	int err;
+ 	uint64_t d2_t0 = 0ull, d2_t1 = 0ull, d2_map_us = 0ull, d2_zero_us = 0ull;
+-	uint64_t d2_cl_us = 0ull, d2_mtx_us = 0ull, d2_smmu_us = 0ull, d2_tot_us = 0ull;
++	uint64_t d2_cl_us = 0ull, d2_mtx_us = 0ull, d2_smmu_us = 0ull, d2_reap_us = 0ull, d2_tot_us = 0ull;
+ 
+ 	if (!g_ready || handle_out == NULL || size == 0ull || size > DDV_GPU_MAX_BO_SIZE) {
+ 		printf("DDV GPU BO_ALLOC FAIL [invalid]: ready=%d out=%p sz=%llu flags=%#x\n",
+@@ -764,7 +767,9 @@
+ 	d2_t1 = mach_absolute_time();
+ 	lck_mtx_lock(&ddv_gpu_mtx);
+ 	d2_mtx_us = ddv_d2_us_since(d2_t1);
++	d2_t1 = mach_absolute_time();
+ 	ddv_bo_reap_zombies_locked();
++	d2_reap_us = ddv_d2_us_since(d2_t1);
+ 	for (i = 0u; i < DDV_GPU_MAX_BOS; i++) {
+ 		if (!g_bos[i].used) {
+ 			break;
+@@ -845,6 +850,7 @@
+ 	__atomic_fetch_add(&g_d2_ba_cl_us, d2_cl_us, __ATOMIC_RELAXED);
+ 	__atomic_fetch_add(&g_d2_ba_mtx_us, d2_mtx_us, __ATOMIC_RELAXED);
+ 	__atomic_fetch_add(&g_d2_ba_smmu_us, d2_smmu_us, __ATOMIC_RELAXED);
++	__atomic_fetch_add(&g_d2_ba_reap_us, d2_reap_us, __ATOMIC_RELAXED);
+ 	ddv_d2_update_max(&g_d2_ba_max_us, d2_tot_us);
+ 	return 0;
+ }
+@@ -1088,6 +1094,7 @@
+ 			return;
+ 		}
+ 	}
++	__atomic_fetch_add(&g_d2_reap_c, 1u, __ATOMIC_RELAXED);
+ 	ddv_smmu_unmap_gem(bo->iova, bo->alloc_size);
+ 	ddv_iova_free_locked(bo->iova, bo->alloc_size);
+ 	if (bo->imported) {
+@@ -1172,6 +1179,7 @@
+ 	if (rel_fn != NULL) {
+ 		rel_fn(rel_ctx);
+ 	}
++	__atomic_fetch_add(&g_d2_bo_close_c, 1u, __ATOMIC_RELAXED);
+ 	return 0;
+ }
+ 
+@@ -1446,7 +1454,8 @@
+ 	uint32_t dp2_ba_c = 0u;
+ 	uint64_t dp2_ba_bytes = 0ull, dp2_ba_tot = 0ull, dp2_ba_map = 0ull;
+ 	uint64_t dp2_ba_zero = 0ull, dp2_ba_cl = 0ull, dp2_ba_mtx = 0ull;
+-	uint64_t dp2_ba_smmu = 0ull, dp2_ba_max = 0ull;
++	uint64_t dp2_ba_smmu = 0ull, dp2_ba_reap = 0ull, dp2_ba_max = 0ull;
++	uint32_t dp2_reap_c = 0u, dp2_close_c = 0u;
+ 	uint64_t dp2_smtx = 0ull, dp2_stot = 0ull, dp2_smax = 0ull;
+ 	uint32_t dp2_scmds = 0u, dp2_sbos = 0u;
+ 	uint32_t *bidxs = NULL;
+@@ -1655,6 +1664,9 @@
+ 		dp2_ba_cl = __atomic_exchange_n(&g_d2_ba_cl_us, 0ull, __ATOMIC_RELAXED);
+ 		dp2_ba_mtx = __atomic_exchange_n(&g_d2_ba_mtx_us, 0ull, __ATOMIC_RELAXED);
+ 		dp2_ba_smmu = __atomic_exchange_n(&g_d2_ba_smmu_us, 0ull, __ATOMIC_RELAXED);
++		dp2_ba_reap = __atomic_exchange_n(&g_d2_ba_reap_us, 0ull, __ATOMIC_RELAXED);
++		dp2_reap_c = __atomic_exchange_n(&g_d2_reap_c, 0u, __ATOMIC_RELAXED);
++		dp2_close_c = __atomic_exchange_n(&g_d2_bo_close_c, 0u, __ATOMIC_RELAXED);
+ 		dp2_ba_max = __atomic_exchange_n(&g_d2_ba_max_us, 0ull, __ATOMIC_RELAXED);
+ 		dp2_smtx = g_d2_sub_mtx_us; g_d2_sub_mtx_us = 0ull;
+ 		dp2_stot = g_d2_sub_tot_us; g_d2_sub_tot_us = 0ull;
+@@ -1691,9 +1703,10 @@
+ 		    (unsigned)dp2_irq_w, (unsigned)dp2_irq_s, (unsigned)dp2_irq_dis,
+ 		    (unsigned)dp2_wf_w, (unsigned)dp2_wf_t, (unsigned)dp2_wf_e,
+ 		    (unsigned long long)dp2_wf_max);
+-		printf("DDV PERF[64] bo_alloc: %uc(%lluKB) tot=%lluus(max=%lluus,map=%lluus,"
++		printf("DDV PERF[64] bo_alloc: %uc(%lluKB) close=%u reap=%uc/%lluus tot=%lluus(max=%lluus,map=%lluus,"
+ 		    "zero=%lluus,cl=%lluus,mtx=%lluus,smmu=%lluus)\n",
+ 		    (unsigned)dp2_ba_c, (unsigned long long)(dp2_ba_bytes >> 10),
++		    (unsigned)dp2_close_c, (unsigned)dp2_reap_c, (unsigned long long)dp2_ba_reap,
+ 		    (unsigned long long)dp2_ba_tot, (unsigned long long)dp2_ba_max,
+ 		    (unsigned long long)dp2_ba_map, (unsigned long long)dp2_ba_zero,
+ 		    (unsigned long long)dp2_ba_cl, (unsigned long long)dp2_ba_mtx,
+diff -ruN a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp	2027-01-01 17:33:00.145055815 +0100
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp	2027-01-01 17:33:00.200858946 +0100
+@@ -111,7 +111,11 @@
+ #define RGPU_SEL_MSM_GEM_CPU_FINI       0x45u
+ #define RGPU_SEL_MSM_GEM_SUBMIT         0x46u
+ #define RGPU_SEL_MSM_WAIT_FENCE         0x47u
++#define RGPU_SEL_MSM_GEM_MADVISE        0x48u
+ #define RGPU_SEL_MSM_SUBMITQUEUE_NEW    0x4au
++
++#define MSM_MADV_WILLNEED               0u
++#define MSM_MADV_DONTNEED               1u
+ #define RGPU_SEL_MSM_SUBMITQUEUE_CLOSE  0x4bu
+ #define RGPU_SEL_SURFACE                0x7eu
+ 
+@@ -218,6 +222,12 @@
+ 	uint32_t queueid;
+ };
+ 
++struct rgpu_drm_msm_gem_madvise {
++	uint32_t handle;
++	uint32_t madv;
++	uint32_t retained;
++};
++
+ struct rgpu_drm_msm_submitqueue {
+ 	uint32_t flags;
+ 	uint32_t prio;
+@@ -246,6 +256,7 @@
+ static_assert(sizeof(struct rgpu_drm_msm_gem_submit_bo) == 16, "submit_bo size");
+ static_assert(sizeof(struct rgpu_drm_msm_gem_submit) == 72, "gem_submit size");
+ static_assert(sizeof(struct rgpu_drm_msm_wait_fence) == 32, "wait_fence size");
++static_assert(sizeof(struct rgpu_drm_msm_gem_madvise) == 12, "gem_madvise size");
+ static_assert(sizeof(struct rgpu_drm_msm_submitqueue) == 12, "submitqueue size");
+ static_assert(sizeof(struct rgpu_surface_req) == 40, "redwood_surface size");
+ 
+@@ -654,6 +665,10 @@
+ 	return ret;
+ }
+ 
++static uint32_t g_rgpu_madv_will;
++static uint32_t g_rgpu_madv_dont;
++static uint32_t g_rgpu_unk_sel;
++
+ IOReturn
+ RedwoodGPUUserClient::externalMethodImpl(uint32_t selector,
+     IOExternalMethodArguments *args,
+@@ -889,6 +904,34 @@
+ 		rgpu_out(args, &a, (uint32_t)sizeof(a));
+ 		return kIOReturnSuccess;
+ 	}
++	case RGPU_SEL_MSM_GEM_MADVISE: {
++		struct rgpu_drm_msm_gem_madvise a;
++		struct ddv_gpu_bo_info info;
++		if (!rgpu_in(args, &a, (uint32_t)sizeof(a))) {
++			return kIOReturnBadArgument;
++		}
++		if (a.madv != MSM_MADV_WILLNEED && a.madv != MSM_MADV_DONTNEED) {
++			return kIOReturnBadArgument;
++		}
++		int err = ddv_gpu_bo_get_info(owner, a.handle, &info);
++		if (err != 0) {
++			return rgpu_errno_to_ioret(err);
++		}
++		a.retained = 1u;
++		rgpu_out(args, &a, (uint32_t)sizeof(a));
++		uint32_t nw = (a.madv == MSM_MADV_WILLNEED)
++		    ? (__atomic_fetch_add(&g_rgpu_madv_will, 1u, __ATOMIC_RELAXED) + 1u)
++		    : __atomic_load_n(&g_rgpu_madv_will, __ATOMIC_RELAXED);
++		uint32_t nd = (a.madv == MSM_MADV_DONTNEED)
++		    ? (__atomic_fetch_add(&g_rgpu_madv_dont, 1u, __ATOMIC_RELAXED) + 1u)
++		    : __atomic_load_n(&g_rgpu_madv_dont, __ATOMIC_RELAXED);
++		uint32_t nt = nw + nd;
++		if (nt == 1u || (nt & 255u) == 0u) {
++			IOLog("REDWOOD GPU: madvise total=%u (will=%u dont=%u last_h=%u)\n",
++			    nt, nw, nd, a.handle);
++		}
++		return kIOReturnSuccess;
++	}
+ 	case RGPU_SEL_SURFACE: {
+ 		struct rgpu_surface_req req;
+ 		if (!rgpu_in(args, &req, (uint32_t)sizeof(req))) {
+@@ -948,9 +991,14 @@
+ 		rgpu_out(args, &req, (uint32_t)sizeof(req));
+ 		return kIOReturnSuccess;
+ 	}
+-	default:
++	default: {
++		uint32_t un = __atomic_fetch_add(&g_rgpu_unk_sel, 1u, __ATOMIC_RELAXED) + 1u;
++		if (un <= 16u || (un & 255u) == 0u) {
++			IOLog("REDWOOD GPU: unsupported selector=%#x (count=%u)\n", selector, un);
++		}
+ 		return kIOReturnUnsupported;
+ 	}
++	}
+ }
+ 
+ void
