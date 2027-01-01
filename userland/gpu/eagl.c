@@ -392,14 +392,48 @@ eagl_enter(struct eagl *e, unsigned offset)
 	}
 }
 
+#ifndef GL_CURRENT_PROGRAM
+#define GL_CURRENT_PROGRAM 0x8B8D
+#endif
+
+/* topaz split timing counters (reset/delta reported in summary()) */
+static uint64_t sp_gl_err_us, sp_gl_err_c;
+static uint64_t sp_tts_bind, sp_tts_blit, sp_tts_ios, sp_tts_n;
+static uint64_t sp_fe_tts, sp_fe_iflush, sp_fe_finish, sp_fe_sync;
+static uint64_t sp_de_wrap, sp_de_inner, sp_de_n;
+static unsigned sp_prev_frames;
+static uint64_t sp_prev_err_us, sp_prev_err_c;
+static uint64_t sp_prev_bind, sp_prev_blit, sp_prev_ios, sp_prev_tts_n;
+static uint64_t sp_prev_fe_tts, sp_prev_iflush, sp_prev_finish, sp_prev_sync;
+static uint64_t sp_prev_de_wrap, sp_prev_de_inner, sp_prev_de_n;
+static GLenum sp_de_mode, sp_de_type;
+static GLsizei sp_de_count;
+static const void *sp_de_idx;
+static int sp_de_grp, sp_de_plain;
+
 static void
 eagl_leave(struct eagl *e, unsigned offset)
 {
 	GLenum error;
 
-	if (check_errors && offset != 0x338 && (error = glGetError()) != 0) {
-		if (e->errors++ < 60) {
-			say("redwood-gl: %s: error %#x\n", eagl_slot_name(offset), error);
+	if (check_errors && offset != 0x338) {
+		uint64_t et0 = now_us();
+		error = glGetError();
+		sp_gl_err_us += now_us() - et0;
+		sp_gl_err_c++;
+		if (error != 0) {
+			if (e->errors++ < 60) {
+				if (offset == 0x220) {
+					GLint prog = 0, fb = 0;
+					glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+					glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+					say("redwood-gl: %s: error %#x (mode=%#x count=%d type=%#x idx=%p grp=%d plain=%d prog=%d fb=%d)\n",
+					    eagl_slot_name(offset), error, (unsigned)sp_de_mode, (int)sp_de_count,
+					    (unsigned)sp_de_type, sp_de_idx, sp_de_grp, sp_de_plain, (int)prog, (int)fb);
+				} else {
+					say("redwood-gl: %s: error %#x\n", eagl_slot_name(offset), error);
+				}
+			}
 		}
 	}
 	{
@@ -503,6 +537,42 @@ summary(struct eagl *e)
 	    e->frames, e->all_calls / frames, e->all_draws / frames, e->all_triangles / frames, e->most_calls,
 	    e->most_triangles, e->frame_us / frames, e->flush_us / frames, e->wait_us / frames, e->readback_us / frames,
 	    e->attach_us / frames, e->shared, e->refused, e->shaders, e->programs, widest_texture, tallest_texture, e->errors);
+	{
+		unsigned df = (e->frames > sp_prev_frames) ? (e->frames - sp_prev_frames) : 1;
+		uint64_t d_err = sp_gl_err_us - sp_prev_err_us;
+		uint64_t d_errc = sp_gl_err_c - sp_prev_err_c;
+		uint64_t d_bind = sp_tts_bind - sp_prev_bind;
+		uint64_t d_blit = sp_tts_blit - sp_prev_blit;
+		uint64_t d_ios = sp_tts_ios - sp_prev_ios;
+		uint64_t d_ttsn = sp_tts_n - sp_prev_tts_n;
+		uint64_t d_ftts = sp_fe_tts - sp_prev_fe_tts;
+		uint64_t d_ifl = sp_fe_iflush - sp_prev_iflush;
+		uint64_t d_fin = sp_fe_finish - sp_prev_finish;
+		uint64_t d_syn = sp_fe_sync - sp_prev_sync;
+		uint64_t d_dew = sp_de_wrap - sp_prev_de_wrap;
+		uint64_t d_dei = sp_de_inner - sp_prev_de_inner;
+		uint64_t d_den = sp_de_n - sp_prev_de_n;
+		say("redwood-gl: split[%u+%u]: fe_tts=%llu(bind=%llu,blit=%llu,ios=%llu,n=%llu) "
+		    "iflush=%llu finish=%llu sync=%llu gl_err=%llu(%llu/f) "
+		    "drawEl=%llu(wrap=%llu,n=%llu) us/f\n",
+		    sp_prev_frames, df,
+		    (unsigned long long)(d_ftts / df), (unsigned long long)(d_bind / df),
+		    (unsigned long long)(d_blit / df), (unsigned long long)(d_ios / df),
+		    (unsigned long long)d_ttsn,
+		    (unsigned long long)(d_ifl / df), (unsigned long long)(d_fin / df),
+		    (unsigned long long)(d_syn / df),
+		    (unsigned long long)(d_err / df), (unsigned long long)(d_errc / df),
+		    (unsigned long long)(d_dei / df), (unsigned long long)(d_dew / df),
+		    (unsigned long long)d_den);
+		sp_prev_frames = e->frames;
+		sp_prev_err_us = sp_gl_err_us; sp_prev_err_c = sp_gl_err_c;
+		sp_prev_bind = sp_tts_bind; sp_prev_blit = sp_tts_blit;
+		sp_prev_ios = sp_tts_ios; sp_prev_tts_n = sp_tts_n;
+		sp_prev_fe_tts = sp_fe_tts; sp_prev_iflush = sp_fe_iflush;
+		sp_prev_finish = sp_fe_finish; sp_prev_sync = sp_fe_sync;
+		sp_prev_de_wrap = sp_de_wrap; sp_prev_de_inner = sp_de_inner;
+		sp_prev_de_n = sp_de_n;
+	}
 	{
 		/* topaz profile: inside GL calls (Mesa) vs. the rest of the frame (CoreAnimation), cores, top entries */
 		unsigned top[5] = { 0, 0, 0, 0, 0 };
@@ -826,6 +896,7 @@ target_to_surface(struct eagl *e, struct image *image)
 	if (image->mirror != 0) {
 		GLint read = 0, draw = 0;
 
+		uint64_t tb0 = now_us(), tb1, tb2, tb3, tb4;
 		/* the frame into the surface's memory, by the GPU (blit_targets); upside down if it is drawn so */
 		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
 		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
@@ -839,13 +910,21 @@ target_to_surface(struct eagl *e, struct image *image)
 		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
 		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->mirror, 0);
+		tb1 = now_us();
 		glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
 		    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		tb2 = now_us();
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+		tb3 = now_us();
 		if (IOSurfaceLock(surface, 0, NULL) == 0) {
 			IOSurfaceUnlock(surface, 0, NULL);
 		}
+		tb4 = now_us();
+		sp_tts_bind += (tb1 - tb0) + (tb3 - tb2);
+		sp_tts_blit += tb2 - tb1;
+		sp_tts_ios += tb4 - tb3;
+		sp_tts_n++;
 		return;
 	}
 	if (image->shared) {
@@ -985,16 +1064,23 @@ frame_end(struct eagl *e, bool finished)
 	before = now_us();
 	for (unsigned i = 0; i < e->image_count; i++) {
 		if (e->images[i].target && e->images[i].drawn && e->images[i].mirror != 0) {
+			uint64_t ft0 = now_us(), ft1, ft2;
 			target_to_surface(e, &e->images[i]);    /* (the GPU's copy: before what follows sends it out) */
+			ft1 = now_us();
 			in_place++;
 			glFlush();                              /* (also after a glFinish: the copy is new since) */
+			ft2 = now_us();
+			sp_fe_tts += ft1 - ft0;
+			sp_fe_iflush += ft2 - ft1;
 		}
 		if (e->images[i].target && e->images[i].drawn && e->images[i].shared) {
 			in_place++;
 		}
 	}
 	if (in_place != 0 && !finished && wait_for_frames) {
+		uint64_t ff0 = now_us();
 		glFinish();             /* the display's driver reads the surface as soon as it is told of it */
+		sp_fe_finish += now_us() - ff0;
 	} else if (in_place != 0 && !finished && sync_frames) {
 		/*
 		 * The display's driver waits for the last submission that named the surface -- and Mesa's
@@ -1004,12 +1090,14 @@ frame_end(struct eagl *e, bool finished)
 		 * the cause of frames with parts missing; that was drawing into the surface itself, see
 		 * blit_targets.)
 		 */
+		uint64_t fs0 = now_us();
 		GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 
 		if (sync != NULL) {
 			(void)glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
 			glDeleteSync(sync);
 		}
+		sp_fe_sync += now_us() - fs0;
 	}
 	waited = now_us();
 	for (unsigned i = 0; i < e->image_count; i++) {
@@ -2896,15 +2984,31 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 	if (trace_placing) {
 		trace_placed_draw(e, mode, type, indices, 0, count);
 	}
-	if (group_draw_begin(e, enabled)) {
-		glDrawElements(mode, count, type, indices);
-		group_draw_end(e, enabled);
-	} else {
-		plain = plain_draw_begin(e, enabled);
-		glDrawElements(mode, count, type, indices);
-		if (plain) {
-			plain_draw_end(e, enabled);
+	{
+		uint64_t d0 = now_us(), d1, d2, d3;
+		sp_de_mode = mode; sp_de_count = count; sp_de_type = type; sp_de_idx = indices;
+		if (group_draw_begin(e, enabled)) {
+			sp_de_grp = 1; sp_de_plain = 0;
+			d1 = now_us();
+			glDrawElements(mode, count, type, indices);
+			d2 = now_us();
+			group_draw_end(e, enabled);
+			d3 = now_us();
+		} else {
+			sp_de_grp = 0;
+			plain = plain_draw_begin(e, enabled);
+			sp_de_plain = plain ? 1 : 0;
+			d1 = now_us();
+			glDrawElements(mode, count, type, indices);
+			d2 = now_us();
+			if (plain) {
+				plain_draw_end(e, enabled);
+			}
+			d3 = now_us();
 		}
+		sp_de_wrap += (d1 - d0) + (d3 - d2);
+		sp_de_inner += d2 - d1;
+		sp_de_n++;
 	}
 	if (trace_listed) {
 		trace_placed_look(e);
