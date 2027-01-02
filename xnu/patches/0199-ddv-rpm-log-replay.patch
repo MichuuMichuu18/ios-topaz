@@ -1,0 +1,69 @@
+From: ddv-sprout
+Subject: [PATCH 0199] ddv gpu: replay RPM probe state in delayed ZAP thread
+
+---
+diff --git a/bsd/dev/ddv_gpu_probe.c b/bsd/dev/ddv_gpu_probe.c
+--- a/bsd/dev/ddv_gpu_probe.c
++++ b/bsd/dev/ddv_gpu_probe.c
+@@ -190,6 +190,8 @@
+ static uint32_t g_rpm_tx_head, g_rpm_rx_tail, g_rpm_tx_total;
+ static uint32_t g_rpm_cx_level;
+ static int g_rpm_probed, g_rpm_probe_only;
++static uint32_t g_rpm_toc_magic, g_rpm_toc_cnt, g_rpm_isen6, g_rpm_ispend6;
++static uint32_t g_rpm_tx_h, g_rpm_tx_t, g_rpm_rx_h, g_rpm_rx_t;
+ 
+ static uint32_t
+ ddv_rpm_rx_avail(void)
+@@ -464,6 +466,8 @@
+ 		for (uint32_t i = 0; i < DDV_RPM_TOC_SIZE / 4u; i++) {
+ 			toc[i] = *(volatile uint32_t *)(ram + DDV_RPM_RAM_SIZE - DDV_RPM_TOC_SIZE + 4u * i);
+ 		}
++		g_rpm_toc_magic = toc[0];
++		g_rpm_toc_cnt = toc[1];
+ 		printf("DDV RPM: TOC magic=%08x count=%u\n", toc[0], toc[1]);
+ 		if (toc[0] != DDV_RPM_TOC_MAGIC || toc[1] > (DDV_RPM_TOC_SIZE - 8u) / 12u) {
+ 			printf("DDV RPM: bad TOC, aborting\n");
+@@ -494,6 +498,12 @@
+ 		ispend6 = *(volatile uint32_t *)(g_rpm_gicd + DDV_GICD_ISPEND6);
+ 		g_rpm_tx_head = *g_rpm_tx.head;
+ 		g_rpm_rx_tail = *g_rpm_rx.tail;
++		g_rpm_isen6 = isen6;
++		g_rpm_ispend6 = ispend6;
++		g_rpm_tx_h = g_rpm_tx_head;
++		g_rpm_tx_t = *g_rpm_tx.tail;
++		g_rpm_rx_h = *g_rpm_rx.head;
++		g_rpm_rx_t = g_rpm_rx_tail;
+ 		printf("DDV RPM: GIC isen6=%#x ispend6=%#x (spi168=%u) tx h=%#x t=%#x rx h=%#x t=%#x\n",
+ 		    isen6, ispend6, (isen6 & DDV_RPM_GIC_BIT) ? 1u : 0u,
+ 		    g_rpm_tx_head, *g_rpm_tx.tail, *g_rpm_rx.head, g_rpm_rx_tail);
+@@ -579,6 +589,18 @@
+ 	return 1;
+ }
+ 
++
++void ddv_rpm_dump_state(void);
++void
++ddv_rpm_dump_state(void)
++{
++	printf("DDV RPM STATE: probed=%d open=%d cx=%u magic=%08x cnt=%u isen6=%#x(spi168=%u) ispend6=%#x tx=%#x/%#x rx=%#x/%#x\n",
++	    g_rpm_probed, (int)g_rpm_open_acked, g_rpm_cx_level,
++	    g_rpm_toc_magic, g_rpm_toc_cnt, g_rpm_isen6,
++	    (g_rpm_isen6 & DDV_RPM_GIC_BIT) ? 1u : 0u, g_rpm_ispend6,
++	    g_rpm_tx_h, g_rpm_tx_t, g_rpm_rx_h, g_rpm_rx_t);
++}
++
+ static const struct ddv_gfx_pll_pt ddv_gfx_pll_pts[] = {
+ 	{ 160u, 0x21u, 0x55555500u, 0x55u, 0x1u, 3u }, /* 640 MHz / 2 / 2 (MinSVS) */
+ 	{ 266u, 0x1bu, 0x55555500u, 0xb5u, 0x0u, 3u }, /* 532 MHz / 1 / 2 (LowSVS) */
+diff --git a/bsd/dev/ddv_gpu_zap.c b/bsd/dev/ddv_gpu_zap.c
+--- a/bsd/dev/ddv_gpu_zap.c
++++ b/bsd/dev/ddv_gpu_zap.c
+@@ -395,6 +395,8 @@
+ 		return;
+ 	}
+ 
++	extern void ddv_rpm_dump_state(void);
++	ddv_rpm_dump_state();
+ 	printf("DDV GPU ZAP: mode=%u fw=%#llx mdt=%u b02=%u\n",
+ 	    mode, (unsigned long long)fw_pa, hdr->mdt_len, hdr->b02_len);
+ 	printf("DDV GPU ZAP: pm4_ver=%#x(dw=%#x,len=%u) pfp_ver=%#x(dw=%#x,len=%u)\n",
