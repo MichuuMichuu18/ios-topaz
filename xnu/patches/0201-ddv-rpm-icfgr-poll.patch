@@ -1,0 +1,127 @@
+From: ddv-sprout
+Subject: [PATCH 0201] ddv gpu: set GICD ICFGR12 rising-edge and add relaxed RPM RX poll
+
+---
+diff --git a/bsd/dev/ddv_gpu_probe.c b/bsd/dev/ddv_gpu_probe.c
+--- a/bsd/dev/ddv_gpu_probe.c
++++ b/bsd/dev/ddv_gpu_probe.c
+@@ -199,6 +199,8 @@
+ static uint32_t g_rpm_post_ok, g_rpm_post_tx_h, g_rpm_post_tx_t, g_rpm_post_rx_h, g_rpm_post_rx_t;
+ static uint32_t g_rpm_bimc_req, g_rpm_bimc_ok, g_rpm_bimc_scale;
+ static uint32_t g_rpm_pll_seen, g_rpm_pll_target, g_rpm_pll_locked, g_rpm_pll_mode0;
++static uint32_t g_rpm_poll_hits, g_rpm_icfgr_wr, g_rpm_enab_ok, g_rpm_mx_ok, g_rpm_cx_ok;
++static uint32_t g_rpm_resp_log_n, g_rpm_resp_log[4][4];
+ static void
+ ddv_rpm_snap_gic(uint32_t out[6])
+ {
+@@ -432,6 +434,10 @@
+ 			ddv_gpu_mb();
+ 			while (ddv_rpm_pump()) {
+ 			}
++		} else if (i >= 50u && (i % 25u) == 0u && ddv_rpm_rx_avail() >= 8u) {
++			g_rpm_poll_hits++;
++			while (ddv_rpm_pump()) {
++			}
+ 		}
+ 		if (*flag) {
+ 			return 1;
+@@ -474,6 +480,12 @@
+ 		printf("DDV RPM: %s: no answer in 2 s\n", what);
+ 		return 0;
+ 	}
++	if (g_rpm_resp_log_n < 4u) {
++		for (uint32_t i = 0; i < 4u; i++) {
++			g_rpm_resp_log[g_rpm_resp_log_n][i] = (i < g_rpm_resp_n) ? g_rpm_resp_w[i] : 0u;
++		}
++		g_rpm_resp_log_n++;
++	}
+ 	printf("DDV RPM: %s answered:", what);
+ 	for (uint32_t i = 0; i < g_rpm_resp_n; i++) {
+ 		printf(" %08x", g_rpm_resp_w[i]);
+@@ -571,6 +583,14 @@
+ 	    (*(volatile uint32_t *)(g_rpm_gicd + DDV_GICD_ISEN6) & DDV_RPM_GIC_BIT) != 0u) {
+ 		return 0;
+ 	}
++	{
++		uint32_t icfgr = *(volatile uint32_t *)(g_rpm_gicd + 0xc30u);
++		if ((icfgr & (3u << 16)) != (2u << 16)) {
++			*(volatile uint32_t *)(g_rpm_gicd + 0xc30u) = (icfgr & ~(3u << 16)) | (2u << 16);
++			ddv_gpu_mb();
++			g_rpm_icfgr_wr = 1u;
++		}
++	}
+ 	*(volatile uint32_t *)(g_rpm_gicd + DDV_GICD_ICPEND6) = DDV_RPM_GIC_BIT;
+ 	ddv_gpu_mb();
+ 	g_rpm_stage = 3u;
+@@ -624,7 +644,10 @@
+ 		return;
+ 	}
+ 	if (scale != 0u) {
+-		(void)ddv_rpm_request(0u, DDV_RPM_CLK0, 2u, DDV_RPM_KEY_ENAB, 1u, "clock scaling enable");
++		if (ddv_rpm_request(0u, DDV_RPM_CLK0, 2u, DDV_RPM_KEY_ENAB, 1u, "clock scaling enable") &&
++		    ddv_rpm_ok()) {
++			g_rpm_enab_ok = 1u;
++		}
+ 	}
+ 	g_rpm_bimc_req = bimc;
+ 	g_rpm_bimc_scale = scale;
+@@ -633,6 +656,7 @@
+ 		g_rpm_bimc_ok = 1u;
+ 		printf("DDV RPM: BIMC vote %u MHz accepted\n", bimc);
+ 	}
++	ddv_rpm_snap_post();
+ }
+ 
+ static int
+@@ -645,12 +669,22 @@
+ 		printf("DDV RPM: cannot open channel for MX/CX vote %u\n", level);
+ 		return 0;
+ 	}
+-	if (!ddv_rpm_request(0u, DDV_RPM_RWMX, 0u, DDV_RPM_KEY_VLVL, level, "MX level vote") || !ddv_rpm_ok() ||
+-	    !ddv_rpm_request(0u, DDV_RPM_RWCX, 0u, DDV_RPM_KEY_VLVL, level, "CX level vote") || !ddv_rpm_ok()) {
+-		printf("DDV RPM: MX/CX level %u refused\n", level);
++	g_rpm_mx_ok = (ddv_rpm_request(0u, DDV_RPM_RWMX, 0u, DDV_RPM_KEY_VLVL, level, "MX level vote") &&
++	    ddv_rpm_ok()) ? 1u : 0u;
++	if (!g_rpm_mx_ok) {
++		ddv_rpm_snap_post();
++		printf("DDV RPM: MX level %u refused\n", level);
++		return 0;
++	}
++	g_rpm_cx_ok = (ddv_rpm_request(0u, DDV_RPM_RWCX, 0u, DDV_RPM_KEY_VLVL, level, "CX level vote") &&
++	    ddv_rpm_ok()) ? 1u : 0u;
++	if (!g_rpm_cx_ok) {
++		ddv_rpm_snap_post();
++		printf("DDV RPM: CX level %u refused\n", level);
+ 		return 0;
+ 	}
+ 	g_rpm_cx_level = level;
++	ddv_rpm_snap_post();
+ 	ddv_gpu_udelay(2000u);
+ 	return 1;
+ }
+@@ -660,10 +694,10 @@
+ void
+ ddv_rpm_dump_state(void)
+ {
+-	printf("DDV RPM STATE: stage=%u probed=%d open=%d ver_ack=%d open_rx=%d irq_hits=%u got_tx=%u got_rx=%u cx=%u bimc=%u(s=%u,ok=%u)\n",
++	printf("DDV RPM STATE: stage=%u probed=%d open=%d ver_ack=%d open_rx=%d irq_hits=%u poll_hits=%u icfgr_wr=%u enab_ok=%u mx_ok=%u cx_ok=%u cx=%u bimc=%u(s=%u,ok=%u)\n",
+ 	    g_rpm_stage, g_rpm_probed, (int)g_rpm_open_acked, (int)g_rpm_ver_acked, (int)g_rpm_open_rx,
+-	    g_rpm_irq_hits, g_rpm_got_tx, g_rpm_got_rx, g_rpm_cx_level,
+-	    g_rpm_bimc_req, g_rpm_bimc_scale, g_rpm_bimc_ok);
++	    g_rpm_irq_hits, g_rpm_poll_hits, g_rpm_icfgr_wr, g_rpm_enab_ok, g_rpm_mx_ok, g_rpm_cx_ok,
++	    g_rpm_cx_level, g_rpm_bimc_req, g_rpm_bimc_scale, g_rpm_bimc_ok);
+ 	printf("DDV RPM TOC: magic=%08x cnt=%u saved=%u\n", g_rpm_toc_magic, g_rpm_toc_cnt, g_rpm_toc_n);
+ 	for (uint32_t i = 0; i < g_rpm_toc_n; i++) {
+ 		printf("DDV RPM TOC[%u]: id=%08x off=%#x sz=%#x\n", i, g_rpm_toc_id[i], g_rpm_toc_off[i], g_rpm_toc_sz[i]);
+@@ -688,6 +722,11 @@
+ 		    i, g_rpm_rx_log[i][0], g_rpm_rx_log[i][0] & 0xffffu, g_rpm_rx_log[i][0] >> 16,
+ 		    g_rpm_rx_log[i][1], g_rpm_rx_log[i][2]);
+ 	}
++	for (uint32_t i = 0; i < g_rpm_resp_log_n; i++) {
++		printf("DDV RPM RESP[%u]: %08x %08x %08x %08x\n",
++		    i, g_rpm_resp_log[i][0], g_rpm_resp_log[i][1],
++		    g_rpm_resp_log[i][2], g_rpm_resp_log[i][3]);
++	}
+ 	if (g_rpm_pll_seen) {
+ 		printf("DDV RPM PLL0: target=%u MHz locked=%u mode0=%#x\n",
+ 		    g_rpm_pll_target, g_rpm_pll_locked, g_rpm_pll_mode0);
