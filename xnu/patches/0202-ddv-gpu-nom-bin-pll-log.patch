@@ -1,0 +1,152 @@
+From: ddv-sprout
+Subject: [PATCH 0202] ddv gpu: read speed bin, add 588/647 MHz (vco=0), replay PLL0 lock
+
+---
+diff --git a/bsd/dev/ddv_gpu_probe.c b/bsd/dev/ddv_gpu_probe.c
+--- a/bsd/dev/ddv_gpu_probe.c
++++ b/bsd/dev/ddv_gpu_probe.c
+@@ -130,6 +130,8 @@
+ 	uint32_t alpha_hi;
+ 	uint32_t post_div_val;
+ 	uint32_t rcg_pre_div;
++	uint32_t vco_val;
++	uint32_t vlvl;
+ };
+ 
+ /*
+@@ -201,6 +203,9 @@
+ static uint32_t g_rpm_pll_seen, g_rpm_pll_target, g_rpm_pll_locked, g_rpm_pll_mode0;
+ static uint32_t g_rpm_poll_hits, g_rpm_icfgr_wr, g_rpm_enab_ok, g_rpm_mx_ok, g_rpm_cx_ok;
+ static uint32_t g_rpm_resp_log_n, g_rpm_resp_log[4][4];
++static uint32_t g_rpm_bin_ok, g_rpm_bin_raw, g_rpm_bin_val;
++static uint32_t g_rpm_pll_req, g_rpm_pll_eff, g_rpm_pll_fb, g_rpm_pll_lk;
++static uint32_t g_rpm_pll_pmode, g_rpm_pll_puser, g_rpm_pll_pst, g_rpm_pll_cfg1;
+ static void
+ ddv_rpm_snap_gic(uint32_t out[6])
+ {
+@@ -727,6 +732,10 @@
+ 		    i, g_rpm_resp_log[i][0], g_rpm_resp_log[i][1],
+ 		    g_rpm_resp_log[i][2], g_rpm_resp_log[i][3]);
+ 	}
++	printf("DDV RPM BIN: ok=%u raw=%#x bin=%u\n", g_rpm_bin_ok, g_rpm_bin_raw, g_rpm_bin_val);
++	printf("DDV RPM PLL: req=%u eff=%u fb=%u locked=%u mode=%#x user=%#x st=%#x cfg1=%#x\n",
++	    g_rpm_pll_req, g_rpm_pll_eff, g_rpm_pll_fb, g_rpm_pll_lk,
++	    g_rpm_pll_pmode, g_rpm_pll_puser, g_rpm_pll_pst, g_rpm_pll_cfg1);
+ 	if (g_rpm_pll_seen) {
+ 		printf("DDV RPM PLL0: target=%u MHz locked=%u mode0=%#x\n",
+ 		    g_rpm_pll_target, g_rpm_pll_locked, g_rpm_pll_mode0);
+@@ -734,10 +743,12 @@
+ }
+ 
+ static const struct ddv_gfx_pll_pt ddv_gfx_pll_pts[] = {
+-	{ 160u, 0x21u, 0x55555500u, 0x55u, 0x1u, 3u }, /* 640 MHz / 2 / 2 (MinSVS) */
+-	{ 266u, 0x1bu, 0x55555500u, 0xb5u, 0x0u, 3u }, /* 532 MHz / 1 / 2 (LowSVS) */
+-	{ 370u, 0x26u, 0xaaaaab00u, 0x8au, 0x0u, 3u }, /* 740 MHz / 1 / 2 (SVS) */
+-	{ 465u, 0x30u, 0x00000000u, 0x70u, 0x0u, 3u }, /* 930 MHz / 1 / 2 (SVS_L1) */
++	{ 160u, 0x21u, 0x55555500u, 0x55u, 0x1u, 3u, 2u,   0u }, /*  640 MHz / 2 / 2 (MinSVS) */
++	{ 266u, 0x1bu, 0x55555500u, 0xb5u, 0x0u, 3u, 2u,   0u }, /*  532 MHz / 1 / 2 (LowSVS) */
++	{ 370u, 0x26u, 0xaaaaab00u, 0x8au, 0x0u, 3u, 2u, 128u }, /*  740 MHz / 1 / 2 (SVS) */
++	{ 465u, 0x30u, 0x00000000u, 0x70u, 0x0u, 3u, 2u, 192u }, /*  930 MHz / 1 / 2 (SVS_PLUS) */
++	{ 588u, 0x3du, 0x00000000u, 0x40u, 0x0u, 3u, 0u, 256u }, /* 1176 MHz / 1 / 2 (NOM) */
++	{ 647u, 0x43u, 0x55555500u, 0x65u, 0x0u, 3u, 0u, 320u }, /* 1294 MHz / 1 / 2 (NOM_PLUS) */
+ };
+ 
+ #define DDV_PLL_MODE_OUTCTRL       (1u << 0)
+@@ -791,22 +802,43 @@
+ 		}
+ 	}
+ 	if (idx < 0) {
+-		printf("DDV GPU PLL0: unsupported ddvgpu_mhz=%u (valid: 19,160,266,370,465), staying on XO\n",
++		printf("DDV GPU PLL0: unsupported ddvgpu_mhz=%u (valid: 19,160,266,370,465,588,647), staying on XO\n",
+ 		    target_mhz);
+ 		return;
+ 	}
++	{
++		vm_offset_t qf = ml_io_map(0x00784000u, 0x1000u);
++		if (qf != 0) {
++			g_rpm_bin_raw = ddv_gpu_rd32(qf, 0x1a0u);
++			g_rpm_bin_val = (g_rpm_bin_raw & 0x1fe00000u) >> 21;
++			g_rpm_bin_ok = 1u;
++		}
++	}
+ 	const struct ddv_gfx_pll_pt *pt = &ddv_gfx_pll_pts[idx];
++	g_rpm_pll_req = target_mhz;
++	if (pt->mhz >= 588u) {
++		int bin_ok = g_rpm_bin_ok && (g_rpm_bin_val == 0u || g_rpm_bin_val == 135u ||
++		    g_rpm_bin_val == 146u || g_rpm_bin_val == 157u);
++		if (!bin_ok) {
++			printf("DDV GPU PLL0: bin_ok=%u bin=%u disallows %u MHz, falling back to 465 MHz\n",
++			    g_rpm_bin_ok, g_rpm_bin_val, pt->mhz);
++			pt = &ddv_gfx_pll_pts[3];
++			g_rpm_pll_fb = 1u;
++		}
++	}
+ 	uint32_t ddvcv = 0u;
+ 	(void)PE_parse_boot_argn("ddvcv", &ddvcv, sizeof(ddvcv));
+-	if (pt->mhz == 465u || (pt->mhz == 370u && ddvcv != 0u)) {
+-		uint32_t lvl = (pt->mhz == 465u) ? 192u : 128u;
+-		if (!ddv_rpm_cx_vote(lvl)) {
+-			if (pt->mhz == 465u) {
+-				printf("DDV GPU PLL0: MX/CX vote failed for 465 MHz, falling back to 266 MHz\n");
++	if (pt->mhz >= 465u || (pt->mhz == 370u && ddvcv != 0u)) {
++		if (!ddv_rpm_cx_vote(pt->vlvl)) {
++			if (pt->mhz >= 465u) {
++				printf("DDV GPU PLL0: MX/CX level %u failed for %u MHz, falling back to 266 MHz\n",
++				    pt->vlvl, pt->mhz);
+ 				pt = &ddv_gfx_pll_pts[1];
++				g_rpm_pll_fb = 2u;
+ 			}
+ 		}
+ 	}
++	g_rpm_pll_eff = pt->mhz;
+ 	if ((mode0 & DDV_PLL_MODE_VOTE_FSM) != 0u) {
+ 		printf("DDV GPU PLL0: FSM mode set (mode=%#x), staying on XO\n", mode0);
+ 		return;
+@@ -832,7 +864,7 @@
+ 	uint32_t umask = DDV_PLL_USER_MAIN_OUT | DDV_PLL_USER_POST_DIV_MASK |
+ 	    DDV_PLL_USER_VCO_MASK | DDV_PLL_USER_ALPHA_EN;
+ 	uint32_t uval = DDV_PLL_USER_MAIN_OUT | (pt->post_div_val << 8) |
+-	    DDV_PLL_USER_VCO_VAL | DDV_PLL_USER_ALPHA_EN;
++	    (pt->vco_val << 20) | DDV_PLL_USER_ALPHA_EN;
+ 	ddv_gpu_wr32(gpucc, DDV_PLL_USER_CTL_OFF, (u0 & ~umask) | uval);
+ 	ddv_gpu_mb();
+ 
+@@ -845,10 +877,13 @@
+ 	uint32_t m_lock = ddv_gpu_poll_mask(gpucc, 0x00u, DDV_PLL_MODE_LOCK_DET,
+ 	    DDV_PLL_MODE_LOCK_DET, 1000u);
+ 	int locked = (m_lock & DDV_PLL_MODE_LOCK_DET) != 0u;
++	g_rpm_pll_lk = locked ? 1u : 0u;
++	g_rpm_pll_puser = ddv_gpu_rd32(gpucc, DDV_PLL_USER_CTL_OFF);
++	g_rpm_pll_pst = ddv_gpu_rd32(gpucc, DDV_PLL_STATUS_OFF);
+ 	if (!locked) {
++		g_rpm_pll_pmode = m_lock;
+ 		printf("DDV GPU PLL0: LOCK TIMEOUT target=%u mode=%#x user=%#x st=%#x, staying on XO\n",
+-		    pt->mhz, m_lock, ddv_gpu_rd32(gpucc, DDV_PLL_USER_CTL_OFF),
+-		    ddv_gpu_rd32(gpucc, DDV_PLL_STATUS_OFF));
++		    pt->mhz, m_lock, g_rpm_pll_puser, g_rpm_pll_pst);
+ 		ddv_gpu_wr32(gpucc, 0x00u, m_base);
+ 		ddv_gpu_mb();
+ 		return;
+@@ -856,10 +891,11 @@
+ 
+ 	ddv_gpu_wr32(gpucc, 0x00u, m_lock | DDV_PLL_MODE_OUTCTRL);
+ 	ddv_gpu_mb();
++	g_rpm_pll_pmode = ddv_gpu_rd32(gpucc, 0x00u);
++	g_rpm_pll_puser = ddv_gpu_rd32(gpucc, DDV_PLL_USER_CTL_OFF);
++	g_rpm_pll_pst = ddv_gpu_rd32(gpucc, DDV_PLL_STATUS_OFF);
+ 	printf("DDV GPU PLL0 post: target=%u MHz mode=%#x user=%#x st=%#x locked=1\n",
+-	    pt->mhz, ddv_gpu_rd32(gpucc, 0x00u),
+-	    ddv_gpu_rd32(gpucc, DDV_PLL_USER_CTL_OFF),
+-	    ddv_gpu_rd32(gpucc, DDV_PLL_STATUS_OFF));
++	    pt->mhz, g_rpm_pll_pmode, g_rpm_pll_puser, g_rpm_pll_pst);
+ 
+ 	/* Switch gfx3d_clk_src (0x1070/0x1074) to gpu_pll0 (src_sel=1), mode=0, hid_div=3 (div 2) */
+ 	uint32_t cfg1 = (cfg0 & ~0x371fu) | (1u << 8) | pt->rcg_pre_div;
+@@ -869,6 +905,7 @@
+ 	ddv_gpu_mb();
+ 	uint32_t cmd1 = ddv_gpu_poll_mask(gpucc, 0x1070u, CMD_UPDATE, 0u, 500u);
+ 	uint32_t cbcr1 = ddv_gpu_rd32(gpucc, 0x1098u);
++	g_rpm_pll_cfg1 = cfg1;
+ 	printf("DDV GPU RCG: gfx3d-pll0 cmd=%#x->%#x cfg=%#x->%#x cbcr=%#x%s\n",
+ 	    cmd0, cmd1, cfg0, cfg1, cbcr1,
+ 	    (cmd1 & CMD_UPDATE) != 0u ? " TIMEOUT" : "");
