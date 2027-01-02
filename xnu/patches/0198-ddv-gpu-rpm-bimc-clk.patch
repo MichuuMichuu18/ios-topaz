@@ -1,0 +1,503 @@
+From: ddv-sprout
+Subject: [PATCH 0198] ddv gpu: RPM GLINK BIMC DDR vote, MX/CX vlvl vote, and 465 MHz PLL0
+
+Adapted from lavender-ios16 patches 0372 and 0385 (MIT License).
+
+---
+diff --git a/bsd/dev/ddv_gpu_probe.c b/bsd/dev/ddv_gpu_probe.c
+--- a/bsd/dev/ddv_gpu_probe.c
++++ b/bsd/dev/ddv_gpu_probe.c
+@@ -17,6 +17,7 @@
+ #include <pexpert/pexpert.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+ void ddv_gpu_probe_init(void);
+ 
+ /* 16 KiB-aligned MMIO windows from twrp.dtb */
+@@ -136,10 +137,453 @@
+  * entries from linux gpucc-sdm660.c ftbl_gfx3d_clk_src + sdm660.dtsi corners.
+  * No RPM SMD vdd_gfx scaling yet, so cap at SVS (370 MHz) and default to MinSVS.
+  */
++/*
++ * 0198: SDM660 RPM GLINK ("rpm_requests") client for BIMC DDR clock voting
++ * and MX/CX regulator corner voting (adapted from lavender-ios16 0372/0385,
++ * MIT License, verified against Nokia 7.2 sdm660.dtsi / sdm660-pm.dtsi).
++ *
++ * Boot-args (all default-off):
++ *   ddvrpm=1     : read-only TOC + GIC + FIFO probe (zero writes)
++ *   ddvrpm=2     : probe + GLINK handshake only (no votes)
++ *   ddvb=<MHz>   : open RPM and vote BIMC clk2:0 "KHz" (100..902)
++ *   ddvbx=<MHz>  : send clk0:2 "Enab"=1 first, then vote BIMC <MHz>
++ *   ddvcv=1      : also vote MX/CX SVS (128) for ddvgpu_mhz=370
++ *   ddvgpu_mhz=465 automatically votes MX/CX SVS_L1 (192) or falls back to 266.
++ */
++#define DDV_RPM_RAM_PA      0x00778000u
++#define DDV_RPM_RAM_SIZE    0x00007000u
++#define DDV_RPM_TOC_SIZE    256u
++#define DDV_RPM_TOC_MAGIC   0x67727430u
++#define DDV_RPM_FIFO_TX     0x61703272u /* ap2r */
++#define DDV_RPM_FIFO_RX     0x72326170u /* r2ap */
++#define DDV_RPM_APCS_ALIGN  0x17910000u /* 16 KiB aligned; apcs_glb at +0x1000 */
++#define DDV_RPM_APCS_OFF    0x1000u
++#define DDV_RPM_APCS_IPC    0x008u
++#define DDV_RPM_GICD_PA     0x17a00000u
++#define DDV_RPM_GICD_SIZE   0x00010000u
++#define DDV_GICD_ISEN6      0x118u      /* SPI 168 = GIC ID 200 */
++#define DDV_GICD_ISPEND6    0x218u
++#define DDV_GICD_ICPEND6    0x298u
++#define DDV_RPM_GIC_BIT     0x100u
++#define DDV_RPM_CHAN        "rpm_requests"
++#define DDV_RPM_LCID        1u
++#define DDV_RPM_SVC_REQ     0x00716572u
++#define DDV_RPM_CLK0        0x306b6c63u
++#define DDV_RPM_CLK2        0x326b6c63u
++#define DDV_RPM_RWCX        0x78637772u
++#define DDV_RPM_RWMX        0x786d7772u
++#define DDV_RPM_KEY_KHZ     0x007a484bu
++#define DDV_RPM_KEY_ENAB    0x62616e45u
++#define DDV_RPM_KEY_VLVL    0x6c766c76u
++
++struct ddv_rpm_pipe {
++	volatile uint32_t *tail;
++	volatile uint32_t *head;
++	volatile uint32_t *fifo;
++	uint32_t len;
++};
++
++static struct ddv_rpm_pipe g_rpm_tx, g_rpm_rx;
++static vm_offset_t g_rpm_apcs, g_rpm_gicd;
++static volatile int g_rpm_ver_acked, g_rpm_open_acked, g_rpm_open_rx, g_rpm_resp;
++static uint32_t g_rpm_msg_id = 1u, g_rpm_resp_w[8], g_rpm_resp_n;
++static uint32_t g_rpm_tx_head, g_rpm_rx_tail, g_rpm_tx_total;
++static uint32_t g_rpm_cx_level;
++static int g_rpm_probed, g_rpm_probe_only;
++
++static uint32_t
++ddv_rpm_rx_avail(void)
++{
++	uint32_t h = *g_rpm_rx.head;
++	uint32_t t = g_rpm_rx_tail;
++
++	if (g_rpm_rx.len == 0u || h >= g_rpm_rx.len) {
++		return 0u;
++	}
++	return h >= t ? h - t : g_rpm_rx.len - t + h;
++}
++
++static void
++ddv_rpm_rx_peek(uint32_t off, uint32_t *dst, uint32_t nwords)
++{
++	uint32_t t = g_rpm_rx_tail + off;
++
++	ddv_gpu_mb();
++	if (t >= g_rpm_rx.len) {
++		t -= g_rpm_rx.len;
++	}
++	for (uint32_t i = 0; i < nwords; i++) {
++		dst[i] = g_rpm_rx.fifo[t / 4u];
++		t += 4u;
++		if (t >= g_rpm_rx.len) {
++			t = 0u;
++		}
++	}
++}
++
++static void
++ddv_rpm_rx_advance(uint32_t n)
++{
++	uint32_t t = g_rpm_rx_tail + n;
++
++	if (t >= g_rpm_rx.len) {
++		t -= g_rpm_rx.len;
++	}
++	g_rpm_rx_tail = t;
++	ddv_gpu_mb();
++	*g_rpm_rx.tail = t;
++	ddv_gpu_mb();
++}
++
++static int
++ddv_rpm_send(const uint32_t *w, uint32_t nbytes)
++{
++	uint32_t head = g_rpm_tx_head;
++
++	if (g_rpm_tx.len == 0u || g_rpm_tx_total + nbytes + 16u > g_rpm_tx.len) {
++		printf("DDV RPM: tx budget exhausted\n");
++		return 0;
++	}
++	g_rpm_tx_total += nbytes;
++	for (uint32_t i = 0; i < nbytes / 4u; i++) {
++		g_rpm_tx.fifo[head / 4u] = w[i];
++		head += 4u;
++		if (head >= g_rpm_tx.len) {
++			head = 0u;
++		}
++	}
++	g_rpm_tx_head = head;
++	ddv_gpu_mb();
++	*g_rpm_tx.head = head;
++	ddv_gpu_mb();
++	*(volatile uint32_t *)(g_rpm_apcs + DDV_RPM_APCS_IPC) = 1u;
++	ddv_gpu_mb();
++	return 1;
++}
++
++static void
++ddv_rpm_cmd(uint32_t cmd, uint32_t p1, uint32_t p2)
++{
++	uint32_t m[2];
++
++	m[0] = cmd | (p1 << 16);
++	m[1] = p2;
++	(void)ddv_rpm_send(m, 8u);
++}
++
++static void
++ddv_rpm_send_open(void)
++{
++	uint32_t m[6];
++	char *name = (char *)&m[2];
++
++	for (uint32_t i = 0; i < 6u; i++) {
++		m[i] = 0u;
++	}
++	m[0] = 2u | (DDV_RPM_LCID << 16);
++	m[1] = (uint32_t)sizeof(DDV_RPM_CHAN);
++	for (uint32_t i = 0; i < (uint32_t)sizeof(DDV_RPM_CHAN); i++) {
++		name[i] = DDV_RPM_CHAN[i];
++	}
++	(void)ddv_rpm_send(m, 24u);
++}
++
++static int
++ddv_rpm_pump(void)
++{
++	uint32_t avail = ddv_rpm_rx_avail();
++	uint32_t w[4], cmd, p1, p2, len;
++
++	if (avail < 8u) {
++		return 0;
++	}
++	ddv_rpm_rx_peek(0u, w, 2u);
++	cmd = w[0] & 0xffffu;
++	p1 = w[0] >> 16;
++	p2 = w[1];
++	switch (cmd) {
++	case 0u: /* VERSION */
++		printf("DDV RPM: glink VERSION %u features %#x\n", p1, p2);
++		ddv_rpm_cmd(1u, 1u, 0u);
++		ddv_rpm_rx_advance(8u);
++		break;
++	case 1u: /* VERSION_ACK */
++		printf("DDV RPM: glink VERSION_ACK %u features %#x\n", p1, p2);
++		g_rpm_ver_acked = 1;
++		ddv_rpm_rx_advance(8u);
++		break;
++	case 2u: { /* OPEN */
++		uint32_t nw[8];
++		char *nm = (char *)nw;
++		uint32_t i;
++
++		len = (8u + p2 + 7u) & ~7u;
++		if (avail < len) {
++			return 0;
++		}
++		for (i = 0; i < 8u; i++) {
++			nw[i] = 0u;
++		}
++		ddv_rpm_rx_peek(8u, nw, ((p2 > 28u ? 28u : p2) + 3u) / 4u);
++		printf("DDV RPM: glink OPEN \"%s\" rcid %u\n", nm, p1);
++		ddv_rpm_cmd(4u, p1, 0u);
++		for (i = 0; i < (uint32_t)sizeof(DDV_RPM_CHAN) && nm[i] == DDV_RPM_CHAN[i]; i++) {
++		}
++		if (i == (uint32_t)sizeof(DDV_RPM_CHAN)) {
++			g_rpm_open_rx = 1;
++		}
++		ddv_rpm_rx_advance(len);
++		break;
++	}
++	case 4u: /* OPEN_ACK */
++		printf("DDV RPM: glink OPEN_ACK lcid %u\n", p1);
++		if (p1 == DDV_RPM_LCID) {
++			g_rpm_open_acked = 1;
++		}
++		ddv_rpm_rx_advance(8u);
++		break;
++	case 3u: /* CLOSE */
++		printf("DDV RPM: glink CLOSE %u\n", p1);
++		ddv_rpm_cmd(11u, p1, 0u);
++		g_rpm_open_acked = 0;
++		ddv_rpm_rx_advance(8u);
++		break;
++	case 5u: /* INTENT */
++		len = (8u + 8u * p2 + 7u) & ~7u;
++		if (avail < len) {
++			return 0;
++		}
++		ddv_rpm_rx_advance(len);
++		break;
++	case 9u:  /* TX_DATA */
++	case 12u: { /* TX_DATA_CONT */
++		uint32_t chunk;
++
++		if (avail < 16u) {
++			return 0;
++		}
++		ddv_rpm_rx_peek(0u, w, 4u);
++		chunk = w[2];
++		len = (16u + chunk + 7u) & ~7u;
++		if (avail < len) {
++			return 0;
++		}
++		g_rpm_resp_n = (chunk / 4u > 8u) ? 8u : (chunk / 4u);
++		ddv_rpm_rx_peek(16u, g_rpm_resp_w, g_rpm_resp_n);
++		g_rpm_resp = 1;
++		ddv_rpm_rx_advance(len);
++		break;
++	}
++	default:
++		ddv_rpm_rx_advance(8u);
++		break;
++	}
++	return 1;
++}
++
++static int
++ddv_rpm_wait(volatile int *flag, uint32_t ms)
++{
++	for (uint32_t i = 0; i < ms; i++) {
++		if ((*(volatile uint32_t *)(g_rpm_gicd + DDV_GICD_ISPEND6) & DDV_RPM_GIC_BIT) != 0u) {
++			*(volatile uint32_t *)(g_rpm_gicd + DDV_GICD_ICPEND6) = DDV_RPM_GIC_BIT;
++			ddv_gpu_mb();
++			while (ddv_rpm_pump()) {
++			}
++		}
++		if (*flag) {
++			return 1;
++		}
++		ddv_gpu_udelay(1000u);
++	}
++	return *flag;
++}
++
++static int
++ddv_rpm_ok(void)
++{
++	return g_rpm_resp_n >= 2u && g_rpm_resp_w[0] == DDV_RPM_SVC_REQ && g_rpm_resp_w[1] == 12u;
++}
++
++static int
++ddv_rpm_request(uint32_t set, uint32_t rtype, uint32_t rid, uint32_t key, uint32_t val, const char *what)
++{
++	uint32_t m[14];
++
++	m[0] = 9u | (DDV_RPM_LCID << 16);
++	m[1] = 0u;
++	m[2] = 40u;
++	m[3] = 0u;
++	m[4] = DDV_RPM_SVC_REQ;
++	m[5] = 32u;
++	m[6] = g_rpm_msg_id++;
++	m[7] = set;
++	m[8] = rtype;
++	m[9] = rid;
++	m[10] = 12u;
++	m[11] = key;
++	m[12] = 4u;
++	m[13] = val;
++	g_rpm_resp = 0;
++	if (!ddv_rpm_send(m, (uint32_t)sizeof(m))) {
++		return 0;
++	}
++	if (!ddv_rpm_wait(&g_rpm_resp, 2000u)) {
++		printf("DDV RPM: %s: no answer in 2 s\n", what);
++		return 0;
++	}
++	printf("DDV RPM: %s answered:", what);
++	for (uint32_t i = 0; i < g_rpm_resp_n; i++) {
++		printf(" %08x", g_rpm_resp_w[i]);
++	}
++	printf("\n");
++	return 1;
++}
++
++static int
++ddv_rpm_open(int do_open)
++{
++	uint32_t toc[DDV_RPM_TOC_SIZE / 4u];
++	vm_offset_t ram, apcs_pg;
++	uint32_t isen6, ispend6;
++
++	if (g_rpm_open_acked) {
++		return 1;
++	}
++	if (!g_rpm_probed) {
++		g_rpm_probed = 1;
++		ram = ml_io_map_wcomb(DDV_RPM_RAM_PA, DDV_RPM_RAM_SIZE);
++		apcs_pg = ml_io_map(DDV_RPM_APCS_ALIGN, 0x4000u);
++		g_rpm_gicd = ml_io_map(DDV_RPM_GICD_PA, DDV_RPM_GICD_SIZE);
++		if (ram == 0 || apcs_pg == 0 || g_rpm_gicd == 0) {
++			printf("DDV RPM: map failed ram=%#lx apcs=%#lx gicd=%#lx\n",
++			    (unsigned long)ram, (unsigned long)apcs_pg, (unsigned long)g_rpm_gicd);
++			return 0;
++		}
++		g_rpm_apcs = apcs_pg + DDV_RPM_APCS_OFF;
++		for (uint32_t i = 0; i < DDV_RPM_TOC_SIZE / 4u; i++) {
++			toc[i] = *(volatile uint32_t *)(ram + DDV_RPM_RAM_SIZE - DDV_RPM_TOC_SIZE + 4u * i);
++		}
++		printf("DDV RPM: TOC magic=%08x count=%u\n", toc[0], toc[1]);
++		if (toc[0] != DDV_RPM_TOC_MAGIC || toc[1] > (DDV_RPM_TOC_SIZE - 8u) / 12u) {
++			printf("DDV RPM: bad TOC, aborting\n");
++			return 0;
++		}
++		for (uint32_t n = 0; n < toc[1]; n++) {
++			uint32_t id = toc[2u + 3u * n];
++			uint32_t off = toc[3u + 3u * n];
++			uint32_t size = toc[4u + 3u * n];
++			struct ddv_rpm_pipe *p = (id == DDV_RPM_FIFO_RX) ? &g_rpm_rx :
++			    (id == DDV_RPM_FIFO_TX) ? &g_rpm_tx : NULL;
++
++			printf("DDV RPM: TOC %08x off=%#x size=%#x\n", id, off, size);
++			if (p == NULL || (off & 3u) != 0u || size < 64u || (size & 7u) != 0u ||
++			    off + size > DDV_RPM_RAM_SIZE) {
++				continue;
++			}
++			p->len = size;
++			p->tail = (volatile uint32_t *)(ram + off);
++			p->head = (volatile uint32_t *)(ram + off + 4u);
++			p->fifo = (volatile uint32_t *)(ram + off + 8u);
++		}
++		if (g_rpm_tx.fifo == NULL || g_rpm_rx.fifo == NULL) {
++			printf("DDV RPM: missing ap2r/r2ap FIFO\n");
++			return 0;
++		}
++		isen6 = *(volatile uint32_t *)(g_rpm_gicd + DDV_GICD_ISEN6);
++		ispend6 = *(volatile uint32_t *)(g_rpm_gicd + DDV_GICD_ISPEND6);
++		g_rpm_tx_head = *g_rpm_tx.head;
++		g_rpm_rx_tail = *g_rpm_rx.tail;
++		printf("DDV RPM: GIC isen6=%#x ispend6=%#x (spi168=%u) tx h=%#x t=%#x rx h=%#x t=%#x\n",
++		    isen6, ispend6, (isen6 & DDV_RPM_GIC_BIT) ? 1u : 0u,
++		    g_rpm_tx_head, *g_rpm_tx.tail, *g_rpm_rx.head, g_rpm_rx_tail);
++		if ((isen6 & DDV_RPM_GIC_BIT) != 0u) {
++			printf("DDV RPM: SPI 168 already enabled in GIC, aborting\n");
++			return 0;
++		}
++	}
++	if (!do_open || g_rpm_probe_only || g_rpm_tx.fifo == NULL || g_rpm_rx.fifo == NULL ||
++	    (*(volatile uint32_t *)(g_rpm_gicd + DDV_GICD_ISEN6) & DDV_RPM_GIC_BIT) != 0u) {
++		return 0;
++	}
++	*(volatile uint32_t *)(g_rpm_gicd + DDV_GICD_ICPEND6) = DDV_RPM_GIC_BIT;
++	ddv_gpu_mb();
++	ddv_rpm_cmd(0u, 1u, 0u); /* VERSION 1, features 0 */
++	if (!ddv_rpm_wait(&g_rpm_open_rx, 3000u)) {
++		printf("DDV RPM: did not open \"%s\" (ver_ack=%d)\n", DDV_RPM_CHAN, (int)g_rpm_ver_acked);
++		return 0;
++	}
++	ddv_rpm_send_open();
++	if (!ddv_rpm_wait(&g_rpm_open_acked, 2000u)) {
++		printf("DDV RPM: did not ack open\n");
++		return 0;
++	}
++	return 1;
++}
++
++static void
++ddv_rpm_boot_init(void)
++{
++	uint32_t rpm_mode = 0u, bimc = 0u, bimcx = 0u, scale = 0u;
++
++	(void)PE_parse_boot_argn("ddvrpm", &rpm_mode, sizeof(rpm_mode));
++	(void)PE_parse_boot_argn("ddvb", &bimc, sizeof(bimc));
++	if (PE_parse_boot_argn("ddvbx", &bimcx, sizeof(bimcx)) && bimcx != 0u) {
++		bimc = bimcx;
++		scale = 1u;
++	}
++	if (rpm_mode == 1u && bimc == 0u) {
++		g_rpm_probe_only = 1;
++		(void)ddv_rpm_open(0);
++		return;
++	}
++	if (rpm_mode < 2u && bimc == 0u) {
++		return;
++	}
++	if (!ddv_rpm_open(1)) {
++		return;
++	}
++	if (bimc == 0u) {
++		return;
++	}
++	if (bimc < 100u || bimc > 902u) {
++		printf("DDV RPM: BIMC %u MHz outside 100..902\n", bimc);
++		return;
++	}
++	if (scale != 0u) {
++		(void)ddv_rpm_request(0u, DDV_RPM_CLK0, 2u, DDV_RPM_KEY_ENAB, 1u, "clock scaling enable");
++	}
++	if (ddv_rpm_request(0u, DDV_RPM_CLK2, 0u, DDV_RPM_KEY_KHZ, bimc * 1000u, "BIMC vote") &&
++	    ddv_rpm_ok()) {
++		printf("DDV RPM: BIMC vote %u MHz accepted\n", bimc);
++	}
++}
++
++static int
++ddv_rpm_cx_vote(uint32_t level)
++{
++	if (level <= g_rpm_cx_level) {
++		return 1;
++	}
++	if (!ddv_rpm_open(1)) {
++		printf("DDV RPM: cannot open channel for MX/CX vote %u\n", level);
++		return 0;
++	}
++	if (!ddv_rpm_request(0u, DDV_RPM_RWMX, 0u, DDV_RPM_KEY_VLVL, level, "MX level vote") || !ddv_rpm_ok() ||
++	    !ddv_rpm_request(0u, DDV_RPM_RWCX, 0u, DDV_RPM_KEY_VLVL, level, "CX level vote") || !ddv_rpm_ok()) {
++		printf("DDV RPM: MX/CX level %u refused\n", level);
++		return 0;
++	}
++	g_rpm_cx_level = level;
++	ddv_gpu_udelay(2000u);
++	return 1;
++}
++
+ static const struct ddv_gfx_pll_pt ddv_gfx_pll_pts[] = {
+ 	{ 160u, 0x21u, 0x55555500u, 0x55u, 0x1u, 3u }, /* 640 MHz / 2 / 2 (MinSVS) */
+ 	{ 266u, 0x1bu, 0x55555500u, 0xb5u, 0x0u, 3u }, /* 532 MHz / 1 / 2 (LowSVS) */
+ 	{ 370u, 0x26u, 0xaaaaab00u, 0x8au, 0x0u, 3u }, /* 740 MHz / 1 / 2 (SVS) */
++	{ 465u, 0x30u, 0x00000000u, 0x70u, 0x0u, 3u }, /* 930 MHz / 1 / 2 (SVS_L1) */
+ };
+ 
+ #define DDV_PLL_MODE_OUTCTRL       (1u << 0)
+@@ -193,11 +637,22 @@
+ 		}
+ 	}
+ 	if (idx < 0) {
+-		printf("DDV GPU PLL0: unsupported ddvgpu_mhz=%u (valid: 19,160,266,370), staying on XO\n",
++		printf("DDV GPU PLL0: unsupported ddvgpu_mhz=%u (valid: 19,160,266,370,465), staying on XO\n",
+ 		    target_mhz);
+ 		return;
+ 	}
+ 	const struct ddv_gfx_pll_pt *pt = &ddv_gfx_pll_pts[idx];
++	uint32_t ddvcv = 0u;
++	(void)PE_parse_boot_argn("ddvcv", &ddvcv, sizeof(ddvcv));
++	if (pt->mhz == 465u || (pt->mhz == 370u && ddvcv != 0u)) {
++		uint32_t lvl = (pt->mhz == 465u) ? 192u : 128u;
++		if (!ddv_rpm_cx_vote(lvl)) {
++			if (pt->mhz == 465u) {
++				printf("DDV GPU PLL0: MX/CX vote failed for 465 MHz, falling back to 266 MHz\n");
++				pt = &ddv_gfx_pll_pts[1];
++			}
++		}
++	}
+ 	if ((mode0 & DDV_PLL_MODE_VOTE_FSM) != 0u) {
+ 		printf("DDV GPU PLL0: FSM mode set (mode=%#x), staying on XO\n", mode0);
+ 		return;
+@@ -687,6 +1142,7 @@
+ 		gfx3d_on = ddv_gpu_enable_branch(gpucc, 0x1098u, "gfx3d");
+ 		ddv_gpu_rcg_xo(gpucc, 0x10b0u, 0, "rbbmtimer");
+ 		(void)ddv_gpu_enable_branch(gpucc, 0x10d0u, "rbbmtimer");
++		ddv_rpm_boot_init();
+ 		if (gfx3d_on) {
+ 			ddv_gpu_set_gfx_pll(gpucc);
+ 		}
